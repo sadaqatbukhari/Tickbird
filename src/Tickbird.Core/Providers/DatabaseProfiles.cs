@@ -43,6 +43,7 @@ public static class DatabaseProfiles
 
         Register(TimescaleDbClient.Profile);
         Register(CrateDbClient.Profile);
+        Register(ElasticsearchClient.Profile);
     }
 
     /// <summary>Adds a database (or replaces the profile of a kind).</summary>

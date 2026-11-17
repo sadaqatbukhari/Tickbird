@@ -58,6 +58,15 @@ public sealed class QueryView : RequestView
         Content = "■  Stop", IsVisible = false, Padding = new Thickness(10, 2), MinHeight = 26, FontSize = 12,
         Foreground = Brush.Parse("#D81730"), Margin = new Thickness(0, 8, 8, 2), VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
     };
+    /// <summary>
+    /// The convert action of databases that can turn a query into their own language (Elasticsearch: SQL into Query DSL).
+    /// Shown only when the connection's profile has <see cref="Tickbird.Core.Providers.DatabaseCapabilities.TranslateQuery"/>.
+    /// </summary>
+    private readonly Button translateButton = new()
+    {
+        Name = "TranslateQueryButton", IsVisible = false, Padding = new Thickness(10, 2), MinHeight = 26, FontSize = 12,
+        Margin = new Thickness(8, 8, 0, 2), VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+    };
     private readonly Avalonia.Threading.DispatcherTimer runTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private CancellationTokenSource? running;
     private bool stopRequested;
@@ -79,6 +88,13 @@ public sealed class QueryView : RequestView
         // Ctrl+F find, Ctrl+H replace, F3 / Shift+F3 next / previous, Esc closes.
         searchPanel = SearchPanel.Install(editor);
         stopButton.Click += (_, _) => CancelQuery();
+        translateButton.Click += async (_, _) =>
+        {
+            try { await TranslateAsync(); }
+            catch (Exception ex) { if (OwnerWindow != null) await Dialogs.ShowExceptionAsync(OwnerWindow, ex); }
+        };
+        // The client is set after the view is created; the action follows the connection's database once the tab is shown.
+        AttachedToVisualTree += (_, _) => UpdateTranslateAction();
         ToolTip.SetTip(stopButton, "Stop the running query");
         runTimer.Tick += (_, _) => summary.Text = $"Running query… {stopwatch.Elapsed.TotalSeconds:0.0} s";
         // The list's own focus check is replaced by this one (see EditorCompletionWindow).
@@ -110,6 +126,8 @@ public sealed class QueryView : RequestView
         var status = new DockPanel();
         DockPanel.SetDock(stopButton, Dock.Left);
         status.Children.Add(stopButton);
+        DockPanel.SetDock(translateButton, Dock.Right);
+        status.Children.Add(translateButton);
         status.Children.Add(summary);
         DockPanel.SetDock(status, Dock.Bottom);
         bottom.Children.Add(status);
@@ -300,6 +318,49 @@ public sealed class QueryView : RequestView
         entry.Rows = total;
         entry.DurationMs = stopwatch.Elapsed.TotalMilliseconds;
         Record(entry);
+    }
+
+    /// <summary>True when the connection's database can convert the query (Elasticsearch: SQL into Query DSL).</summary>
+    public bool CanTranslate => Client?.Connection.Profile.Supports(Tickbird.Core.Providers.DatabaseCapabilities.TranslateQuery) == true;
+
+    /// <summary>The convert button (exposed for tests).</summary>
+    public Button TranslateButton => translateButton;
+
+    /// <summary>Shows the convert action, with the database's words, when the connection supports it.</summary>
+    public void UpdateTranslateAction()
+    {
+        translateButton.IsVisible = CanTranslate;
+        if (!CanTranslate) return;
+        var text = Client.Connection.Profile.TranslateQueryText;
+        translateButton.Content = "⇄  " + text;
+        ToolTip.SetTip(translateButton, text + ": replaces the SQL query (or the selected one) with the request the database runs for it, so you can see and edit it.");
+    }
+
+    /// <summary>
+    /// Replaces the SQL query (the selection, or the whole editor) with the database's own query: for Elasticsearch,
+    /// <c>GET index/_search</c> and the Query DSL from <c>_sql/translate</c>. The change can be undone (Ctrl+Z).
+    /// </summary>
+    public async Task TranslateAsync()
+    {
+        if (!CanTranslate) return;
+        var selection = editor.SelectedText;
+        var query = QueryText.TextToExecute(selection, editor.Text);
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            if (OwnerWindow != null) await Dialogs.ShowMessageAsync(OwnerWindow, Client.Connection.Profile.TranslateQueryText, "Select or enter a SQL query to convert.");
+            return;
+        }
+        summary.Text = "Converting…";
+        string converted;
+        try { converted = await Client.TranslateQueryAsync(Database, query); }
+        catch
+        {
+            summary.Text = "The query could not be converted.";
+            throw;
+        }
+        if (!string.IsNullOrEmpty(selection)) editor.SelectedText = converted;
+        else editor.Document.Replace(0, editor.Document.TextLength, converted);
+        summary.Text = "Converted. Edit the request if needed and run it (F5); Ctrl+Z brings the SQL back.";
     }
 
     /// <summary>True while a query from this editor is running.</summary>

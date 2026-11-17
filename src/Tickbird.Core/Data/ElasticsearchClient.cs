@@ -1,0 +1,496 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Tickbird.Core.Data.Elasticsearch;
+using Tickbird.Core.Providers;
+
+namespace Tickbird.Core.Data;
+
+/// <summary>
+/// Elasticsearch (and OpenSearch, which speaks the same REST API) over plain HTTP. It maps onto the app's concepts so the
+/// shared views work: the top level of the tree has three groups (<see cref="IndicesGroup"/>, <see cref="AliasesGroup"/>,
+/// <see cref="DataStreamsGroup"/>) where other databases have databases; an index, alias or data stream is a measurement;
+/// its mapping gives the field list, and keyword fields are the "tags" whose values IntelliSense offers.
+/// <para>
+/// A query tab runs a REST request (<c>GET my-index/_search</c> and a Query DSL body) or SQL (the <c>_sql</c> endpoint),
+/// see <see cref="ElasticsearchRequest"/>. SQL can be turned into Query DSL with <see cref="TranslateQueryAsync"/>
+/// (<c>_sql/translate</c>). Results are flattened by <see cref="ElasticsearchResults"/>.
+/// </para>
+/// Plain HttpClient keeps the client small and the same on Windows, Linux and macOS, and works with Elasticsearch 7, 8 and 9
+/// and OpenSearch alike (the official client checks the product and refuses the others).
+/// </summary>
+public sealed class ElasticsearchClient : DatabaseClient, IDisposable
+{
+    /// <summary>The tree group listing the indices (hidden and system indices, whose names start with a dot, are left out).</summary>
+    public const string IndicesGroup = "Indices";
+
+    /// <summary>The tree group listing the aliases.</summary>
+    public const string AliasesGroup = "Aliases";
+
+    /// <summary>The tree group listing the data streams.</summary>
+    public const string DataStreamsGroup = "Data Streams";
+
+    /// <summary>The default HTTP port of Elasticsearch.</summary>
+    public const ushort HttpPort = 9200;
+
+    /// <summary>Rows asked per page of a SQL query.</summary>
+    public const int SqlFetchSize = 1000;
+
+    /// <summary>The most rows a SQL query reads (further pages are not fetched; add LIMIT or narrow the query).</summary>
+    public const int SqlMaxRows = 10000;
+
+    /// <summary>Documents shown by the starter query of an index.</summary>
+    public const int SamplePageSize = 100;
+
+    /// <summary>Values asked for one keyword field (IntelliSense and Show Keyword Values).</summary>
+    public const int TagValueLimit = 500;
+
+    private const DatabaseCapabilities Capabilities =
+        DatabaseCapabilities.TagKeys | DatabaseCapabilities.TagValues | DatabaseCapabilities.FieldKeys
+        | DatabaseCapabilities.Diagnostics | DatabaseCapabilities.TranslateQuery;
+
+    /// <summary>How Elasticsearch looks in the app.</summary>
+    public static readonly DatabaseProfile Profile = new(DatabaseKind.Elasticsearch, "Elasticsearch", HttpPort, isSql: true,
+        AuthenticationStyle.UsernamePasswordOrApiKey, Capabilities,
+        new DatabaseTerms("Index", "Indices", "Keyword Fields", "Keyword Values", "Mapping", "Shards", "Delete All Documents",
+            "Continuous Query", "Retention Policy", "User", "Continuous Queries", "Retention Policies", "Users")
+        {
+            Database = "Group",
+            Databases = "Groups"
+        },
+        connection => new ElasticsearchClient(connection))
+    {
+        UsesDatabaseName = false,
+        SupportsSkipTlsVerify = true,
+        OpenRunsSampleQuery = true,
+        TranslateQueryText = "Convert to Query DSL",
+        VersionLabel = "Elasticsearch Version",
+        UrlSchemes = new[] { "elasticsearch", "elastic", "es", "http", "https" },
+        SignInHint = "Leave the user empty and put an API key in the password box to sign in with an API key. "
+                     + "A new Elasticsearch 8 has the user elastic and needs HTTPS (turn on Use SSL, and Skip TLS verification for its self-signed certificate).",
+        ConnectionHint = "Connects to the REST API (port 9200). Sign in with a user and password, or leave the user empty and enter an API key as the password.",
+        SampleQuery = SampleSearch,
+        CompletionExtras = new (string, string, bool)[]
+        {
+            ("MATCH()", "Full-text match (SQL)", true), ("QUERY()", "Query string (SQL)", true), ("SCORE()", "Relevance score (SQL)", true),
+            ("HISTOGRAM()", "Bucket by interval (SQL)", true), ("DATE_TRUNC()", "Truncate a date (SQL)", true),
+            ("TODAY()", "Today's date (SQL)", true), ("NOW()", "The current time (SQL)", true),
+            ("GET", "REST request: GET index/_search", false), ("POST", "REST request: POST index/_search", false),
+            ("_search", "Search endpoint", false), ("_count", "Count endpoint", false), ("_mapping", "Mapping endpoint", false),
+            ("match_all", "Query DSL", false), ("bool", "Query DSL", false), ("must", "Query DSL", false), ("filter", "Query DSL", false),
+            ("should", "Query DSL", false), ("must_not", "Query DSL", false), ("term", "Query DSL", false), ("terms", "Query DSL", false),
+            ("range", "Query DSL", false), ("match", "Query DSL", false), ("aggs", "Query DSL", false), ("size", "Query DSL", false),
+        }
+    };
+
+    private readonly HttpClient http;
+    private readonly bool ownsHttp;
+
+    public ElasticsearchClient(DatabaseConnection connection) : this(connection, null) { }
+
+    /// <summary>Creates the client. Tests pass a handler that answers without a server.</summary>
+    public ElasticsearchClient(DatabaseConnection connection, HttpMessageHandler? handler) : base(connection)
+    {
+        if (handler == null)
+        {
+            var own = new HttpClientHandler();
+            if (connection.SkipTlsVerify || DatabaseClientFactory.AllowUntrustedSsl())
+                own.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+            handler = own;
+        }
+        http = new HttpClient(handler, disposeHandler: true)
+        {
+            BaseAddress = BaseAddressOf(connection),
+            Timeout = TimeSpan.FromMinutes(5)
+        };
+        ownsHttp = true;
+        if (AuthorizationOf(connection) is { } authorization) http.DefaultRequestHeaders.Authorization = authorization;
+        http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+    }
+
+    /// <summary>The address of the REST API: <c>https://host:9200/</c>.</summary>
+    public static Uri BaseAddressOf(DatabaseConnection connection)
+    {
+        var host = ConnectionAdvisor.CleanHost(connection.Host);
+        if (host.Contains(':') && !host.StartsWith('[')) host = "[" + host + "]";          // IPv6
+        var port = connection.Port == 0 ? HttpPort : connection.Port;
+        return new Uri($"{(connection.UseSsl ? "https" : "http")}://{host}:{port.ToString(CultureInfo.InvariantCulture)}/");
+    }
+
+    /// <summary>
+    /// How the connection signs in: an API key (<c>Authorization: ApiKey …</c>) when it has a token, basic authentication
+    /// when it has a user, or nothing for an open cluster.
+    /// </summary>
+    public static AuthenticationHeaderValue? AuthorizationOf(DatabaseConnection connection)
+    {
+        if (!string.IsNullOrWhiteSpace(connection.Token)) return new AuthenticationHeaderValue("ApiKey", connection.Token.Trim());
+        if (!string.IsNullOrWhiteSpace(connection.Username))
+            return new AuthenticationHeaderValue("Basic",
+                Convert.ToBase64String(Encoding.UTF8.GetBytes(connection.Username + ":" + (connection.Password ?? ""))));
+        return null;
+    }
+
+    /// <summary>The starter query of an index: its first page of documents (change <c>from</c> for the next page).</summary>
+    public static string SampleSearch(string index) =>
+        $"GET {Uri.EscapeDataString(index).Replace("%2A", "*")}/_search\n"
+        + "{\n  \"query\": { \"match_all\": {} },\n  \"from\": 0,\n  \"size\": " + SamplePageSize.ToString(CultureInfo.InvariantCulture) + "\n}";
+
+    public void Dispose()
+    {
+        if (ownsHttp) http.Dispose();
+    }
+
+    // ------------------------------------------------------------------ tree
+
+    /// <summary>
+    /// The groups of the tree. Reads the cluster first, so a wrong password or host fails here (the connection test relies on it).
+    /// </summary>
+    public override async Task<IEnumerable<string>> GetDatabaseNamesAsync()
+    {
+        await GetJsonAsync("").ConfigureAwait(false);
+        return new[] { IndicesGroup, AliasesGroup, DataStreamsGroup };
+    }
+
+    public override async Task<IEnumerable<string>> GetMeasurementNamesAsync(string database)
+    {
+        switch (database)
+        {
+            case AliasesGroup:
+                return (await GetAliasesAsync().ConfigureAwait(false)).Keys.OrderBy(n => n, StringComparer.Ordinal).ToList();
+            case DataStreamsGroup:
+                return (await GetDataStreamsAsync().ConfigureAwait(false)).Keys.OrderBy(n => n, StringComparer.Ordinal).ToList();
+            default:
+                var json = await GetJsonAsync("_cat/indices?format=json&h=index&s=index").ConfigureAwait(false);
+                return (json as JArray ?? new JArray()).Select(i => (string?)i["index"])
+                    .Where(n => !string.IsNullOrEmpty(n) && !IsHidden(n)).Select(n => n!).ToList();
+        }
+    }
+
+    /// <summary>Hidden and system indices (<c>.kibana</c>, <c>.ds-…</c> backing indices) start with a dot.</summary>
+    public static bool IsHidden(string name) => name.StartsWith('.');
+
+    /// <summary>Alias → the indices it points at.</summary>
+    private async Task<Dictionary<string, List<string>>> GetAliasesAsync()
+    {
+        var json = await GetJsonAsync("_alias").ConfigureAwait(false) as JObject ?? new JObject();
+        var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var index in json.Properties())
+            foreach (var alias in (index.Value["aliases"] as JObject ?? new JObject()).Properties())
+            {
+                if (IsHidden(alias.Name)) continue;
+                if (!result.TryGetValue(alias.Name, out var list)) result[alias.Name] = list = new List<string>();
+                list.Add(index.Name);
+            }
+        return result;
+    }
+
+    /// <summary>Data stream → its backing indices. Empty on a server without data streams (before 7.9, OpenSearch 1).</summary>
+    private async Task<Dictionary<string, List<string>>> GetDataStreamsAsync()
+    {
+        JToken json;
+        try { json = await GetJsonAsync("_data_stream").ConfigureAwait(false); }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.BadRequest or HttpStatusCode.MethodNotAllowed)
+        {
+            return new Dictionary<string, List<string>>();
+        }
+        var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var stream in (json["data_streams"] as JArray ?? new JArray()).OfType<JObject>())
+        {
+            var name = (string?)stream["name"];
+            if (string.IsNullOrEmpty(name) || IsHidden(name)) continue;
+            result[name] = (stream["indices"] as JArray ?? new JArray()).Select(i => (string?)i["index_name"]).Where(n => n != null).Select(n => n!).ToList();
+        }
+        return result;
+    }
+
+    // ------------------------------------------------------------------ fields
+
+    public override async Task<IEnumerable<FieldKey>> GetFieldKeysAsync(string database, string measurement)
+    {
+        Require(measurement, nameof(measurement));
+        var json = await GetJsonAsync(EscapePath(measurement) + "/_mapping").ConfigureAwait(false) as JObject ?? new JObject();
+        return ElasticsearchResults.MappingFields(json);
+    }
+
+    public override async Task<IEnumerable<string>> GetTagKeysAsync(string database, string measurement) =>
+        (await GetFieldKeysAsync(database, measurement).ConfigureAwait(false))
+        .Where(f => ElasticsearchResults.IsKeywordType(f.Type)).Select(f => f.Name).ToList();
+
+    /// <summary>The most common values of a keyword field, from a <c>terms</c> aggregation.</summary>
+    public override async Task<IEnumerable<TagValue>> GetTagValuesAsync(string database, string measurement, string tag)
+    {
+        Require(measurement, nameof(measurement));
+        Require(tag, nameof(tag));
+        var body = TagValuesBody(tag);
+        var json = await SendJsonAsync(HttpMethod.Post, EscapePath(measurement) + "/_search", body.ToString(Formatting.None)).ConfigureAwait(false);
+        var buckets = json["aggregations"]?["values"]?["buckets"] as JArray ?? new JArray();
+        return buckets.Select(b => (string?)b["key_as_string"] ?? Convert.ToString(ElasticsearchResults.ToValue(b["key"]), CultureInfo.InvariantCulture))
+            .Where(v => !string.IsNullOrEmpty(v)).Select(v => new TagValue(tag, v!)).ToList();
+    }
+
+    /// <summary>The search that lists a field's values (exposed for tests).</summary>
+    public static JObject TagValuesBody(string field) => new()
+    {
+        ["size"] = 0,
+        ["aggs"] = new JObject { ["values"] = new JObject { ["terms"] = new JObject { ["field"] = field, ["size"] = TagValueLimit } } }
+    };
+
+    /// <summary>
+    /// The fields of every index, alias or data stream of a group, from one <c>_mapping</c> request (and the alias or data
+    /// stream list), so IntelliSense does not ask index by index.
+    /// </summary>
+    public override async Task<IReadOnlyList<MeasurementSchema>> GetDatabaseSchemaAsync(string database)
+    {
+        var mapping = await GetJsonAsync("_mapping?expand_wildcards=all").ConfigureAwait(false) as JObject ?? new JObject();
+        Dictionary<string, List<string>> members = database switch
+        {
+            AliasesGroup => await GetAliasesAsync().ConfigureAwait(false),
+            DataStreamsGroup => await GetDataStreamsAsync().ConfigureAwait(false),
+            _ => mapping.Properties().Select(p => p.Name).Where(n => !IsHidden(n)).ToDictionary(n => n, n => new List<string> { n }, StringComparer.Ordinal)
+        };
+        return members.OrderBy(m => m.Key, StringComparer.OrdinalIgnoreCase).Select(m =>
+        {
+            var fields = ElasticsearchResults.MappingFields(mapping, m.Value);
+            return new MeasurementSchema(m.Key, fields.Where(f => !ElasticsearchResults.IsKeywordType(f.Type)).ToList(),
+                fields.Where(f => ElasticsearchResults.IsKeywordType(f.Type)).Select(f => f.Name).ToList());
+        }).ToList();
+    }
+
+    // ------------------------------------------------------------------ queries
+
+    public override Task<IEnumerable<ResultSeries>> QueryAsync(string database, string query) =>
+        QueryAsync(database, query, CancellationToken.None);
+
+    /// <summary>Runs a REST request or a SQL query (see <see cref="ElasticsearchRequest"/>).</summary>
+    public override async Task<IEnumerable<ResultSeries>> QueryAsync(string database, string query, CancellationToken cancellationToken)
+    {
+        var request = ElasticsearchRequest.Parse(query);
+        if (request.Kind == ElasticsearchQueryKind.Sql) return new[] { await QuerySqlAsync(request.Text, cancellationToken).ConfigureAwait(false) };
+
+        var method = new HttpMethod(request.Method);
+        // _bulk and _msearch take one JSON value per line.
+        var ndjson = request.Path.Contains("_bulk", StringComparison.Ordinal) || request.Path.Contains("_msearch", StringComparison.Ordinal);
+        var body = request.Body == null ? null : ndjson ? ToNdjson(request.Body) : request.Body;
+        var text = await SendAsync(method, request.Path, body, ndjson ? "application/x-ndjson" : "application/json", cancellationToken).ConfigureAwait(false);
+        if (method == HttpMethod.Head) return new[] { ElasticsearchResults.Properties(new JObject { ["exists"] = true }) };
+        // _cat without format=json answers in text: one column of lines.
+        if (!LooksLikeJson(text))
+            return new[] { new ResultSeries(null, new List<string> { "response" }, new Dictionary<string, string>(),
+                text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => (IList<object>)new List<object> { l.TrimEnd('\r') }).ToList()) };
+        return ElasticsearchResults.FromResponse(text);
+    }
+
+    /// <summary>Runs SQL page by page (cursor) up to <see cref="SqlMaxRows"/> rows, then closes the cursor.</summary>
+    private async Task<ResultSeries> QuerySqlAsync(string sql, CancellationToken cancellationToken)
+    {
+        var first = await SendJsonAsync(HttpMethod.Post, "_sql?format=json", SqlBody(sql).ToString(Formatting.None), cancellationToken).ConfigureAwait(false) as JObject
+                    ?? new JObject();
+        var pages = new List<JArray>();
+        var rows = (first["rows"] as JArray)?.Count ?? 0;
+        var cursor = (string?)first["cursor"];
+        while (!string.IsNullOrEmpty(cursor) && rows < SqlMaxRows)
+        {
+            var next = await SendJsonAsync(HttpMethod.Post, "_sql?format=json", new JObject { ["cursor"] = cursor }.ToString(Formatting.None), cancellationToken)
+                .ConfigureAwait(false);
+            var page = next["rows"] as JArray ?? new JArray();
+            pages.Add(page);
+            rows += page.Count;
+            cursor = (string?)next["cursor"];
+            if (page.Count == 0) break;
+        }
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            try { await SendAsync(HttpMethod.Post, "_sql/close", new JObject { ["cursor"] = cursor }.ToString(Formatting.None), "application/json", CancellationToken.None).ConfigureAwait(false); }
+            catch (HttpRequestException) { /* the cursor expires by itself */ }
+        }
+        var result = ElasticsearchResults.FromSql(first, pages);
+        while (result.Values.Count > SqlMaxRows) result.Values.RemoveAt(result.Values.Count - 1);
+        return result;
+    }
+
+    /// <summary>The body of a SQL request (exposed for tests).</summary>
+    public static JObject SqlBody(string sql) => new() { ["query"] = ElasticsearchRequest.CleanSql(sql), ["fetch_size"] = SqlFetchSize };
+
+    /// <summary>
+    /// Turns SQL into Query DSL with <c>_sql/translate</c> and returns the editor text <c>GET index/_search</c> followed by the
+    /// DSL. Text that already is a REST request is returned unchanged.
+    /// </summary>
+    public override async Task<string> TranslateQueryAsync(string database, string query, CancellationToken cancellationToken = default)
+    {
+        var request = ElasticsearchRequest.Parse(query);
+        if (request.Kind != ElasticsearchQueryKind.Sql)
+            throw new InvalidOperationException("This is already a Query DSL request. Write a SQL query (SELECT … FROM index) to convert it.");
+        var dsl = await SendAsync(HttpMethod.Post, "_sql/translate", new JObject { ["query"] = request.Text }.ToString(Formatting.None),
+            "application/json", cancellationToken).ConfigureAwait(false);
+        return TranslatedText(request.Text, dsl);
+    }
+
+    /// <summary>The editor text for the answer of <c>_sql/translate</c> to a SQL query (exposed for tests).</summary>
+    public static string TranslatedText(string sql, string translateResponse) =>
+        ElasticsearchRequest.FormatSearch(ElasticsearchRequest.FindIndex(sql), translateResponse);
+
+    // ------------------------------------------------------------------ server
+
+    public override async Task<PingResponse> PingAsync()
+    {
+        var watch = Stopwatch.StartNew();
+        var info = await GetJsonAsync("").ConfigureAwait(false);
+        watch.Stop();
+        return new PingResponse(true, watch.Elapsed, VersionOf(info));
+    }
+
+    /// <summary>The version from <c>GET /</c>: <c>8.15.0</c>, or <c>OpenSearch 2.17.0</c>.</summary>
+    public static string VersionOf(JToken info)
+    {
+        var number = (string?)info["version"]?["number"] ?? "unknown";
+        var distribution = (string?)info["version"]?["distribution"];
+        if (string.IsNullOrEmpty(distribution) || distribution == "elasticsearch") return number;
+        var product = distribution == "opensearch" ? "OpenSearch" : CultureInfo.InvariantCulture.TextInfo.ToTitleCase(distribution);
+        return $"{product} {number}";
+    }
+
+    public override async Task<ServerDiagnostics> GetDiagnosticsAsync()
+    {
+        var info = await GetJsonAsync("").ConfigureAwait(false);
+        var properties = new List<KeyValuePair<string, string>>
+        {
+            new("Cluster", (string?)info["cluster_name"] ?? ""), new("Node", (string?)info["name"] ?? ""),
+            new("Version", VersionOf(info)), new("Build", (string?)info["version"]?["build_hash"] ?? ""),
+            new("Build date", (string?)info["version"]?["build_date"] ?? ""), new("Lucene", (string?)info["version"]?["lucene_version"] ?? ""),
+        };
+        try
+        {
+            var health = await GetJsonAsync("_cluster/health").ConfigureAwait(false);
+            foreach (var (key, label) in new[] { ("status", "Health"), ("number_of_nodes", "Nodes"), ("number_of_data_nodes", "Data nodes"),
+                         ("active_primary_shards", "Primary shards"), ("active_shards", "Active shards"), ("unassigned_shards", "Unassigned shards"),
+                         ("active_shards_percent_as_number", "Active shards %") })
+                properties.Add(new(label, Convert.ToString(ElasticsearchResults.ToValue(health[key]), CultureInfo.InvariantCulture) ?? ""));
+        }
+        catch (HttpRequestException ex) { properties.Add(new("Health", "Not allowed: " + ex.Message)); }
+        return new ServerDiagnostics
+        {
+            Hostname = Connection.Host, BuildVersion = VersionOf(info), CurrentTime = DateTime.UtcNow, Properties = properties
+        };
+    }
+
+    // ------------------------------------------------------------------ HTTP
+
+    private Task<JToken> GetJsonAsync(string path) => SendJsonAsync(HttpMethod.Get, path, null);
+
+    private async Task<JToken> SendJsonAsync(HttpMethod method, string path, string? body, CancellationToken cancellationToken = default)
+    {
+        var text = await SendAsync(method, path, body, "application/json", cancellationToken).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(text) ? new JObject() : ElasticsearchResults.Parse(text);
+    }
+
+    private async Task<string> SendAsync(HttpMethod method, string path, string? body, string mediaType, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var request = new HttpRequestMessage(method, path);
+        if (body != null)
+        {
+            request.Content = new StringContent(body, Encoding.UTF8);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+        }
+        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Elasticsearch request failed ({(int)response.StatusCode} {response.StatusCode}): {ElasticsearchResults.ErrorMessage(text)}",
+                null, response.StatusCode);
+        return text;
+    }
+
+    private static bool LooksLikeJson(string text)
+    {
+        var trimmed = text.TrimStart();
+        return trimmed.StartsWith('{') || trimmed.StartsWith('[');
+    }
+
+    /// <summary>Each JSON value of a body on its own line, as <c>_bulk</c> and <c>_msearch</c> need (with the final newline).</summary>
+    public static string ToNdjson(string body)
+    {
+        var builder = new StringBuilder();
+        using var reader = new JsonTextReader(new StringReader(body)) { SupportMultipleContent = true, DateParseHandling = DateParseHandling.None };
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonToken.Comment) continue;
+            builder.Append(JToken.ReadFrom(reader).ToString(Formatting.None)).Append('\n');
+        }
+        return builder.ToString();
+    }
+
+    /// <summary>An index, alias, data stream or pattern for a URL path (keeps <c>*</c> and <c>,</c>).</summary>
+    public static string EscapePath(string name) =>
+        string.Join(",", name.Split(',').Select(part => Uri.EscapeDataString(part.Trim()).Replace("%2A", "*")));
+
+    private static void Require(string value, string name)
+    {
+        if (string.IsNullOrWhiteSpace(value)) throw new ArgumentNullException(name);
+    }
+
+    private static Task<T> Unsupported<T>(string message) => Task.FromException<T>(new NotSupportedException(message));
+
+    // ------------------------------------------------------------------ not supported (the profile hides these commands)
+
+    public override Task<CommandResult> CreateDatabaseAsync(string database) =>
+        Unsupported<CommandResult>("Elasticsearch has no databases. Create an index with a query: PUT my-index");
+    public override Task<CommandResult> DropDatabaseAsync(string database) =>
+        Unsupported<CommandResult>("Elasticsearch has no databases.");
+    public override Task<IEnumerable<RetentionPolicy>> GetRetentionPoliciesAsync(string database) =>
+        Unsupported<IEnumerable<RetentionPolicy>>("Elasticsearch keeps data with index lifecycle policies (ILM), not retention policies.");
+    public override Task<CommandResult> CreateRetentionPolicyAsync(string database, string policyName, string duration, int replication, bool isDefault = false) =>
+        Unsupported<CommandResult>("Elasticsearch keeps data with index lifecycle policies (ILM), not retention policies.");
+    public override Task<CommandResult> AlterRetentionPolicyAsync(string database, string policyName, string duration, int replication, bool isDefault = false) =>
+        Unsupported<CommandResult>("Elasticsearch keeps data with index lifecycle policies (ILM), not retention policies.");
+    public override Task<CommandResult> DropRetentionPolicyAsync(string database, string policyName) =>
+        Unsupported<CommandResult>("Elasticsearch keeps data with index lifecycle policies (ILM), not retention policies.");
+    public override Task<CommandResult> DropMeasurementAsync(string database, string measurement) =>
+        Unsupported<CommandResult>("Delete an index with a query: DELETE my-index");
+    public override Task<IEnumerable<string>> GetSeriesNamesAsync(string database, string measurement = null) =>
+        Unsupported<IEnumerable<string>>("Series are an InfluxDB concept.");
+    public override Task<CommandResult> DropSeriesAsync(string database, string measurement = null) =>
+        Unsupported<CommandResult>("Series are an InfluxDB concept.");
+    public override Task<IEnumerable<RunningQuery>> GetRunningQueriesAsync() =>
+        Unsupported<IEnumerable<RunningQuery>>("Use GET _tasks?actions=*search&detailed from a query tab.");
+    public override Task<CommandResult> KillQueryAsync(int pid) =>
+        Unsupported<CommandResult>("Use POST _tasks/<task id>/_cancel from a query tab.");
+    public override Task<IEnumerable<ContinuousQuery>> GetContinousQueriesAsync(string database) =>
+        Unsupported<IEnumerable<ContinuousQuery>>("Continuous queries are an InfluxDB concept (Elasticsearch has transforms).");
+    public override Task<CommandResult> CreateContinuousQueryAsync(ContinuousQueryParams cqParams) =>
+        Unsupported<CommandResult>("Continuous queries are an InfluxDB concept (Elasticsearch has transforms).");
+    public override Task<CommandResult> DropContinuousQueryAsync(string database, string cqName) =>
+        Unsupported<CommandResult>("Continuous queries are an InfluxDB concept (Elasticsearch has transforms).");
+    public override Task<CommandResult> BackfillAsync(string database, BackfillParams backfillParams) =>
+        Unsupported<CommandResult>("Backfill is an InfluxDB operation.");
+    public override Task<CommandResult> WriteAsync(string database, string measurement, IDictionary<string, object> tags,
+        IDictionary<string, object> fields, DateTime timeStamp, string retentionPolicy = null) =>
+        Unsupported<CommandResult>("Index documents with a query: POST my-index/_doc { … }");
+    public override Task<CommandResult> WriteAsync(string database, DataPoint point, string retentionPolicy = null) =>
+        Unsupported<CommandResult>("Index documents with a query: POST my-index/_doc { … }");
+    public override Task<CommandResult> WriteAsync(string database, IEnumerable<DataPoint> points, string retentionPolicy = null) =>
+        Unsupported<CommandResult>("Index documents with a query: POST _bulk");
+    public override Task<ServerStats> GetStatsAsync() =>
+        Unsupported<ServerStats>("Use GET _nodes/stats or GET _cluster/stats from a query tab.");
+    public override Task<IEnumerable<DatabaseUser>> GetUsersAsync() =>
+        Unsupported<IEnumerable<DatabaseUser>>("Manage Elasticsearch users in Kibana or with the _security API.");
+    public override Task<CommandResult> CreateUserAsync(string username, string password, bool isAdmin) =>
+        Unsupported<CommandResult>("Manage Elasticsearch users in Kibana or with the _security API.");
+    public override Task<CommandResult> DropUserAsync(string username) =>
+        Unsupported<CommandResult>("Manage Elasticsearch users in Kibana or with the _security API.");
+    public override Task<CommandResult> SetPasswordAsync(string username, string password) =>
+        Unsupported<CommandResult>("Manage Elasticsearch users in Kibana or with the _security API.");
+    public override Task<IEnumerable<DatabaseGrant>> GetPrivilegesAsync(string username) =>
+        Unsupported<IEnumerable<DatabaseGrant>>("Manage Elasticsearch roles in Kibana or with the _security API.");
+    public override Task<CommandResult> GrantAdministratorAsync(string username) =>
+        Unsupported<CommandResult>("Manage Elasticsearch roles in Kibana or with the _security API.");
+    public override Task<CommandResult> RevokeAdministratorAsync(string username) =>
+        Unsupported<CommandResult>("Manage Elasticsearch roles in Kibana or with the _security API.");
+    public override Task<CommandResult> GrantPrivilegeAsync(string username, DatabasePrivileges privilege, string database) =>
+        Unsupported<CommandResult>("Manage Elasticsearch roles in Kibana or with the _security API.");
+    public override Task<CommandResult> RevokePrivilegeAsync(string username, DatabasePrivileges privilege, string database) =>
+        Unsupported<CommandResult>("Manage Elasticsearch roles in Kibana or with the _security API.");
+}

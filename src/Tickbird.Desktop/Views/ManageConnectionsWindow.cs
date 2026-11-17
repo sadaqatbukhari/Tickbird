@@ -347,6 +347,7 @@ public sealed class ManageConnectionsWindow : Window
         existing.Name = updated.Name; existing.Host = updated.Host; existing.Port = updated.Port;
         existing.Database = updated.Database; existing.Username = updated.Username; existing.Password = updated.Password;
         existing.UseSsl = updated.UseSsl; existing.ServerVersion = updated.ServerVersion; existing.Kind = updated.Kind; existing.Token = updated.Token;
+        existing.SkipTlsVerify = updated.SkipTlsVerify;
         existing.Group = app.Settings.EnsureGroup(updated.Group);
         existing.Color = updated.Color;
         app.Save();

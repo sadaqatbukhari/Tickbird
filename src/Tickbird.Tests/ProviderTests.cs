@@ -30,7 +30,7 @@ public class ProviderTests
         var names = DatabaseProfiles.All.Select(p => p.DisplayName).ToList();
         Assert.Equal(names.Count, names.Distinct().Count());
         Assert.Contains("TimescaleDB", names);
-        Assert.Equal(new[] { "InfluxDB 1.x", "InfluxDB 3.x", "TimescaleDB", "CrateDB" }, names);
+        Assert.Equal(new[] { "InfluxDB 1.x", "InfluxDB 3.x", "TimescaleDB", "CrateDB", "Elasticsearch" }, names);
     }
 
     [Fact]

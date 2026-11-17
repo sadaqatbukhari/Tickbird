@@ -41,6 +41,11 @@ Derive from `DatabaseClient` directly and fill in the abstract members. Return q
 timestamps as `DateTime` in UTC). Choose capabilities honestly: a command whose capability is missing is hidden, so you can
 start with a read-only client (list databases and tables, run a query) and add features one at a time.
 
+`ElasticsearchClient` is the example of a database that is not SQL-first: it talks to a REST API with `HttpClient`, maps its
+top level to three groups (Indices, Aliases, Data Streams) where others have databases, flattens JSON documents into
+`ResultSeries` (`Data/Elasticsearch/ElasticsearchResults`), and adds a query-tab action through the `TranslateQuery` capability
+(SQL into Query DSL). Its tests answer HTTP from a fake `HttpMessageHandler`, so they need no server.
+
 ## Design patterns that make this reusable
 
 | Pattern | Where | What it saves |

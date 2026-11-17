@@ -98,6 +98,12 @@ namespace Tickbird.Core.Data
         public bool UseSsl { get; set; }
 
         /// <summary>
+        /// Accepts any server certificate for this connection only (a self-signed certificate on a test cluster). Offered
+        /// by databases whose profile has <see cref="DatabaseProfile.SupportsSkipTlsVerify"/>. Older files have none (false).
+        /// </summary>
+        public bool SkipTlsVerify { get; set; }
+
+        /// <summary>
         /// Gets the combined/unified host connection string including protocol and port number for
         /// HTTP API access to the InfluxDB server.
         /// </summary>

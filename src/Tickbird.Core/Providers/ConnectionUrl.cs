@@ -62,11 +62,14 @@ public static class ConnectionUrl
             || (query.TryGetValue("ssl", out var ssl) && TrueWords.Contains(ssl))
             || (query.TryGetValue("tls", out var tls) && TrueWords.Contains(tls));
 
-        query.TryGetValue("token", out var token);
+        if (!query.TryGetValue("token", out var token)) query.TryGetValue("api_key", out token);
         var tokenLogin = profile.Authentication == AuthenticationStyle.Token;
+        // Elasticsearch signs in with a user and password, or with an API key (?api_key=...) when there is no user.
+        var eitherLogin = profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey;
         return new ParsedConnectionUrl(profile.Kind, uri.Host.Trim('[', ']'), (ushort)port,
             tokenLogin ? null : user, tokenLogin ? null : password,
-            database.Length == 0 ? null : Unescape(database), secure, tokenLogin ? token ?? password : null);
+            database.Length == 0 ? null : Unescape(database), secure,
+            tokenLogin ? token ?? password : eitherLogin ? token : null);
     }
 
     private static string Unescape(string text) => Uri.UnescapeDataString(text);

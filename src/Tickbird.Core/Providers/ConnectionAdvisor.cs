@@ -59,7 +59,7 @@ public static class ConnectionAdvisor
         var profile = connection.Profile;
         var host = CleanHost(connection.Host);
         if (host.Length == 0) return profile.DisplayName;
-        var name = profile.Authentication == AuthenticationStyle.UsernamePassword && !string.IsNullOrWhiteSpace(connection.Username)
+        var name = profile.Authentication != AuthenticationStyle.Token && !string.IsNullOrWhiteSpace(connection.Username)
             ? connection.Username!.Trim() + "@" + host
             : host;
         return connection.Port != 0 && connection.Port != profile.DefaultPort ? $"{name}:{connection.Port}" : name;

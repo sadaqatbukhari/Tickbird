@@ -3,7 +3,7 @@
 # Tickbird
 > **Disclaimer.** The program is provided AS IS with NO WARRANTY OF ANY KIND, INCLUDING THE WARRANTY OF DESIGN, MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE. The provider of this tool is not responsible or liable for any loss of data, or any other loss or damage, arising from its use. Back up your data before running commands that change or delete it. See [Disclaimer](#disclaimer).
 
-**Tickbird is a cross-platform desktop client for exploring and managing time series databases. It currently supports [InfluxDB](https://www.influxdata.com/time-series-platform/influxdb/) (1.x and 3.x), [TimescaleDB](https://www.timescale.com/) and [CrateDB](https://cratedb.com/), and is built so that more databases (such as QuestDB) can be added.**
+**Tickbird is a cross-platform desktop client for exploring and managing time series databases. It currently supports [InfluxDB](https://www.influxdata.com/time-series-platform/influxdb/) (1.x and 3.x), [TimescaleDB](https://www.timescale.com/), [CrateDB](https://cratedb.com/) and [Elasticsearch](https://www.elastic.co/elasticsearch), and is built so that more databases (such as QuestDB) can be added.**
 
 Its inspiration comes from other similar database management tools such as [SQL Server Management Studio](https://en.wikipedia.org/wiki/SQL_Server_Management_Studio)
 . Tickbird supports InfluxDB 1.x, InfluxDB 3.x, TimescaleDB and CrateDB.
@@ -16,6 +16,7 @@ integration uses the official `InfluxDB3.Client` package, and TimescaleDB and Cr
 * **InfluxDB 1.x and 3.x connections** - Choose the server generation when creating or editing a connection.
 * **TimescaleDB** - Manage a TimescaleDB (PostgreSQL) server with the same tools as InfluxDB: databases, hypertables, tags and fields, chunks, retention policies, continuous aggregates, backfill, roles and privileges, running queries, diagnostics and statistics. See [Working with TimescaleDB](#working-with-timescaledb).
 * **CrateDB** - Browse and manage a CrateDB cluster over its PostgreSQL protocol: tables in all schemas, text columns and other columns, partitions, users and privileges, running jobs, nodes and health. The toolbar shows only what CrateDB can do. See [Working with CrateDB](#working-with-cratedb).
+* **Elasticsearch** - Browse indices, aliases and data streams, open an index's documents and mapping, run Query DSL requests or SQL, and convert SQL into Query DSL. See the [Elasticsearch help](docs/help/elasticsearch.md).
 * **Built for more databases** - Each database is described by a profile (what it can do, its words and defaults) and one client class, and the tree, menus, query editor, results, charts and maps are shared. See [adding a database](docs/adding-a-database.md).
 * **Official InfluxData clients** - Both integrations use the standard packages maintained by InfluxData.
 * **InfluxDB 3 SQL support** - Browse databases and tables, run SQL queries, write data, and perform health checks.
@@ -174,7 +175,7 @@ Use the Connection Settings dialog to configure the details of the InfluxDB conn
 
  * **URL** - Optional. Paste a connection string such as `postgresql://app:pw@db.example.com:5433/metrics?sslmode=require`, `crate://crate@localhost:5434` or `https://influx.example.com:8181/telemetry?token=...` and the server, host, port, user, password or token, database and SSL are filled in. The box is cleared afterwards so a password does not stay on screen. `postgresql://` means TimescaleDB, `crate://` CrateDB; `http(s)://` means InfluxDB 1.x, or 3.x on port 8181.
  * **Name** - The name of the connection. This is the label you will see when working with this connection. While it is still the default it follows your choices, for example `crate@localhost`; a name you type is never replaced.
- * **Version** - Select the database: **InfluxDB 1.x**, **InfluxDB 3.x**, **TimescaleDB** or **CrateDB**. The port, the sign-in fields and the available commands follow your choice.
+ * **Version** - Select the database: **InfluxDB 1.x**, **InfluxDB 3.x**, **TimescaleDB**, **CrateDB** or **Elasticsearch**. The port, the sign-in fields and the available commands follow your choice.
  * **Group** - Optional. Pick an existing group or type a new name, for example `PROD`. See [Connection Groups](#connection-groups).
  * **Address** - The InfluxDB server's host URI. Exclude protocol information. **Port** is filled in to the right.
  * **Database** - The database to use for the connection. Leave this blank to list all databases _(requires admin privileges)_.
@@ -182,7 +183,7 @@ Use the Connection Settings dialog to configure the details of the InfluxDB conn
  * **API Token** - Bearer token for an InfluxDB 3.x connection.
  * **Use SSL** - Whether or not to use SSL security (HTTPS) when connecting to InfluxDB.
 
-InfluxDB 1.x defaults to port `8086`; InfluxDB 3.x defaults to port `8181`; TimescaleDB and CrateDB default to port `5432`.
+InfluxDB 1.x defaults to port `8086`; InfluxDB 3.x defaults to port `8181`; TimescaleDB and CrateDB default to port `5432`; Elasticsearch defaults to port `9200`.
 
 **Notes while you type.** The dialog points out likely mistakes under the server fields: a scheme or path in the host (`http://`), a port typed after the host, `0.0.0.0`, a missing InfluxDB 3.x token, a local PostgreSQL that may already use port 5432, and CrateDB's HTTP port 4200. Warnings do not stop you saving; errors do. When you leave the **Address** box, a pasted URL or `host:port` is turned into the plain host name and the port, and saving does the same.
 

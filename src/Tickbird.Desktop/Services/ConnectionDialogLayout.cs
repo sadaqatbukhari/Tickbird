@@ -20,15 +20,15 @@ internal static class ConnectionDialogLayout
 
     internal static Parts Apply(FormDialog dialog, bool creating, TextBox name, Control group, Control colors,
         ComboBox server, TextBox host, NumericUpDown port, TextBox database, TextBox username,
-        TextBlock usernameLabel, TextBox secret, TextBlock secretLabel, CheckBox useSsl)
+        TextBlock usernameLabel, TextBox secret, TextBlock secretLabel, CheckBox useSsl, CheckBox? skipTls = null)
     {
         dialog.Width = 520;
         dialog.Background = Brushes.White;
         dialog.Foreground = Ink;
         if (Icons.Get("Connection") is { } icon) dialog.Icon = new WindowIcon(icon);
         dialog.Classes.Add("connectionEditor");
-        foreach (var control in new Control[] { name, group, colors, server, host, port, database, username, secret, useSsl })
-            if (control.Parent is Panel parent) parent.Children.Remove(control);
+        foreach (var control in new Control?[] { name, group, colors, server, host, port, database, username, secret, useSsl, skipTls })
+            if (control?.Parent is Panel parent) parent.Children.Remove(control);
         AddStyle(dialog, "TextBox", (TextBox.ForegroundProperty, Ink), (TextBox.FontSizeProperty, 12d),
             (TextBox.MinHeightProperty, 32d), (TextBox.BorderBrushProperty, Brush.Parse("#D4DFEC")),
             (TextBox.CornerRadiusProperty, new CornerRadius(4)), (TextBox.PaddingProperty, new Thickness(10, 6)));
@@ -130,6 +130,12 @@ internal static class ConnectionDialogLayout
         toggle.Bind(ToggleSwitch.IsCheckedProperty, new Binding(nameof(CheckBox.IsChecked)) { Source = useSsl, Mode = BindingMode.TwoWay });
         Grid.SetColumn(toggle, 2);
         ssl.Children.Add(toggle);
+        if (skipTls != null)
+        {
+            skipTls.FontSize = 12;
+            skipTls.Foreground = Ink;
+            skipTls.Margin = new Thickness(31, 8, 0, 0);
+        }
 
         var generalHeading = Section("GENERAL");
         generalHeading.BorderThickness = new Thickness(0);
@@ -140,8 +146,10 @@ internal static class ConnectionDialogLayout
         var body = new StackPanel { Margin = new Thickness(24, 18, 24, 20), Children =
         {
             generalHeading, general, Section("SERVER"), serverFields, hint, advice,
-            Section("AUTHENTICATION"), auth, ssl, testResult
+            Section("AUTHENTICATION"), auth, ssl
         } };
+        if (skipTls != null) body.Children.Add(skipTls);
+        body.Children.Add(testResult);
         dialog.SetBody(body);
         return new Parts(databaseLabel, hint, url, urlNote, advice, testResult);
     }

@@ -1,0 +1,98 @@
+# Elasticsearch help
+
+Tickbird connects to Elasticsearch (7.x, 8.x, 9.x) and OpenSearch over the REST API. You can browse indices, aliases and data
+streams, read an index's documents and mapping, run Query DSL requests and SQL, and turn SQL into Query DSL.
+
+## 1. Start a server to try
+
+```bash
+docker run -d --name tickbird-es -p 9200:9200 -e discovery.type=single-node -e xpack.security.enabled=false docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+```
+
+In **Manage Connections** choose **Elasticsearch**, host `localhost`, port `9200`.
+
+With security on (the default of Elasticsearch 8), turn on **Use SSL**, and **Skip TLS certificate verification** for the
+cluster's self-signed certificate. Sign in either way:
+
+| Sign-in | Username | Password / API key |
+| --- | --- | --- |
+| User and password (basic) | `elastic` | the password |
+| API key | *(empty)* | the encoded API key (the `encoded` value of `POST _security/api_key`) |
+| Open cluster | *(empty)* | *(empty)* |
+
+A connection string works too: `https://elastic:secret@search.example.com:9200` or `elasticsearch://search.example.com?api_key=...`.
+
+**Skip TLS certificate verification** applies to this connection only; *Settings › Allow untrusted certificates* applies to all.
+
+## 2. What you see in the tree
+
+| Tree item | Is |
+| --- | --- |
+| Connection | The cluster |
+| **Indices** | Every index. Hidden and system indices (names starting with `.`) are left out. |
+| **Aliases** | Every alias. |
+| **Data Streams** | Every data stream (empty on servers without them). |
+| Index, alias or data stream | Double-click to open its first 100 documents. |
+
+Right-click an index for **New Query**, **Show Keyword Fields**, **Show Keyword Values** and **Show Mapping** (every field
+with its type, objects flattened as `host.name`, multi-fields as `message.keyword`). **Diagnostics** on the connection shows
+the version and cluster health. Commands that do not apply (retention policies, continuous queries, users, record editing...)
+are hidden.
+
+## 3. Queries
+
+A query tab takes three forms:
+
+```
+GET logs-*/_search
+{
+  "query": { "range": { "@timestamp": { "gte": "now-1h" } } },
+  "from": 0,
+  "size": 100
+}
+```
+
+A **request**: a method and a path on the first line (as in Kibana Dev Tools) and an optional JSON body. Any endpoint works,
+for example `GET _cat/indices?format=json`, `GET _cluster/health`, `PUT my-index` or `POST _bulk`. Change `from` for the next page.
+
+```
+{ "query": { "match": { "message": "timeout" } } }
+```
+
+A bare **JSON body**: searched across all indices (`POST _search`).
+
+```sql
+SELECT "host.name", COUNT(*) AS requests FROM "logs-*" GROUP BY "host.name" ORDER BY requests DESC LIMIT 10
+```
+
+Anything else is **SQL**, run with the `_sql` endpoint (up to 10,000 rows).
+
+**Convert to Query DSL** (under the results) sends the SQL, or the selected SQL, to `_sql/translate` and replaces it with
+`GET index/_search` and the generated Query DSL, so you can read and edit it. **Ctrl+Z** brings the SQL back.
+
+## 4. Results
+
+| Response | Shown as |
+| --- | --- |
+| Search | One row per document: `_index`, `_id`, `_score`, then the `_source` fields flattened (`host.name`). Arrays stay one cell (`["a","b"]`). A field that only some documents have is blank in the others. ISO 8601 dates become dates, so the chart has a time axis. |
+| Aggregations | One table per bucket aggregation (`key`, `doc_count` and each metric below it); top-level metrics in one `metrics` row. |
+| SQL | The SQL columns and rows. |
+| `_cat` with `format=json`, other arrays | A table. |
+| Anything else | Property and value rows. |
+
+Filter, export (CSV, JSON), chart and map work as for the other databases.
+
+## 5. When something fails
+
+| Message | Try |
+| --- | --- |
+| `401 Unauthorized` / `security_exception` | Check the user and password, or leave the user empty for an API key. |
+| The secure connection could not be set up | Turn on **Use SSL** for an Elasticsearch 8 with security; tick **Skip TLS certificate verification** for a self-signed certificate. |
+| `index_not_found_exception` | The index in the request line does not exist. |
+| `verification_exception` (SQL) | A column or index name is wrong; quote names with dots or dashes: `"host.name"`, `"logs-*"`. |
+| The request body is not valid JSON | Fix the body; nothing was sent. |
+
+## 6. Integration tests
+
+`ElasticsearchIntegrationTests` runs every command against a real server when `TICKBIRD_ES_HOST` is set (see the class
+comment for the Docker command and the optional port, SSL, user, password and API key variables).

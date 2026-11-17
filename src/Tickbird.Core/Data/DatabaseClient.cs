@@ -321,6 +321,17 @@ namespace Tickbird.Core.Data
 
         #endregion Records
 
+        #region Translate
+
+        /// <summary>
+        /// Turns a query into the database's own query language and returns the text to put in the editor (Elasticsearch:
+        /// SQL into a Query DSL request). Databases whose profile has <see cref="Providers.DatabaseCapabilities.TranslateQuery"/> override this.
+        /// </summary>
+        public virtual Task<string> TranslateQueryAsync(string database, string query, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("Converting queries is not supported for this database.");
+
+        #endregion Translate
+
         #region Server
 
         /// <summary>

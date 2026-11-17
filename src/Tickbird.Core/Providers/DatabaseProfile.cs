@@ -12,7 +12,8 @@ public enum DatabaseKind
     InfluxDb1 = 0,
     InfluxDb3 = 3,
     TimescaleDb = 10,
-    CrateDb = 11
+    CrateDb = 11,
+    Elasticsearch = 20
 }
 
 /// <summary>What a database can do; the UI shows only the commands a database supports.</summary>
@@ -56,6 +57,11 @@ public enum DatabaseCapabilities
     DeleteRecords = 1 << 20,
     /// <summary>All three record operations.</summary>
     AllRecordOperations = EditRecords | InsertRecords | DeleteRecords,
+    /// <summary>
+    /// Turns a query of the editor into the database's own query language (Elasticsearch: SQL into Query DSL), so the
+    /// query tab offers a convert action (see <see cref="DatabaseProfile.TranslateQueryText"/>).
+    /// </summary>
+    TranslateQuery = 1 << 21,
 }
 
 /// <summary>How a connection signs in.</summary>
@@ -64,7 +70,12 @@ public enum AuthenticationStyle
     /// <summary>User name and password; both can be left empty for an open server.</summary>
     UsernamePassword,
     /// <summary>A bearer or API token.</summary>
-    Token
+    Token,
+    /// <summary>
+    /// Either a user name and password, or an API key (Elasticsearch). With a user name the secret is the password;
+    /// without one it is the API key (saved in <see cref="DatabaseConnection.Token"/>).
+    /// </summary>
+    UsernamePasswordOrApiKey
 }
 
 /// <summary>The words the UI uses for the database's concepts, so menus read naturally for each database.</summary>
@@ -185,6 +196,21 @@ public sealed class DatabaseProfile
 
     /// <summary>The label of the server version in the Ping result, for example "InfluxDB Version".</summary>
     public string VersionLabel { get; init; } = "Version";
+
+    /// <summary>
+    /// True when the connection dialog offers "Skip TLS certificate verification" for this one connection
+    /// (<see cref="DatabaseConnection.SkipTlsVerify"/>), besides the app-wide setting for untrusted certificates.
+    /// </summary>
+    public bool SupportsSkipTlsVerify { get; init; }
+
+    /// <summary>
+    /// True when opening a measurement (double-click in the tree) also runs its starter query, so the data shows at once
+    /// (Elasticsearch: the first page of an index's documents). Otherwise the query only opens.
+    /// </summary>
+    public bool OpenRunsSampleQuery { get; init; }
+
+    /// <summary>The text of the query tab's convert action (for example "Convert to Query DSL") when <see cref="DatabaseCapabilities.TranslateQuery"/> is supported.</summary>
+    public string TranslateQueryText { get; init; } = "Convert Query";
 
     /// <summary>Writes the starter query of a new query tab.</summary>
     public Func<string, string> SampleQuery { get; init; } = measurement => $"SELECT * FROM \"{measurement}\" LIMIT 100";

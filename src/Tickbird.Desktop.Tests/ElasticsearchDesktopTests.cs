@@ -1,0 +1,191 @@
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using Avalonia.Controls;
+using Avalonia.Headless.XUnit;
+using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
+using Avalonia.Threading;
+using Tickbird.Core.Data;
+using Tickbird.Core.Providers;
+using Tickbird.Core.Settings;
+using Tickbird.Desktop.Services;
+using Tickbird.Desktop.Views.Requests;
+
+namespace Tickbird.Desktop.Tests;
+
+/// <summary>Elasticsearch in the app: the connection dialog (API key or password, skip TLS) and the query tab's Convert to Query DSL.</summary>
+public class ElasticsearchDesktopTests
+{
+    private static async Task<(Window Owner, FormDialog Dialog, Task<DatabaseConnection?> Result)> Open(DatabaseConnection? existing)
+    {
+        var owner = new Window();
+        owner.Show();
+        var result = TickbirdDialogs.ConnectionAsync(owner, existing, new TickbirdSettings());
+        if (result.IsFaulted) await result;
+        var dialog = Assert.IsType<FormDialog>(Assert.Single(owner.OwnedWindows));
+        dialog.UpdateLayout();
+        Pump();
+        return (owner, dialog, result);
+    }
+
+    private static void Pump() { for (var i = 0; i < 5; i++) Dispatcher.UIThread.RunJobs(); }
+
+    private static T Named<T>(FormDialog d, string name) where T : Control => d.GetLogicalDescendants().OfType<T>().Single(c => c.Name == name);
+    private static ComboBox ServerBox(FormDialog d) => d.GetLogicalDescendants().OfType<ComboBox>().Single(c => c.Items.Cast<object>().Contains("Elasticsearch"));
+    private static TextBox User(FormDialog d) => d.GetLogicalDescendants().OfType<TextBox>().Single(t => t.Watermark == "Enter username");
+    private static NumericUpDown Port(FormDialog d) => d.GetLogicalDescendants().OfType<NumericUpDown>().Single();
+
+    private static void Choose(FormDialog dialog, string name)
+    {
+        var box = ServerBox(dialog);
+        box.SelectedIndex = box.Items.Cast<object>().ToList().IndexOf(name);
+        Pump();
+    }
+
+    private static async Task<DatabaseConnection?> Save(FormDialog dialog, Task<DatabaseConnection?> result)
+    {
+        var save = Assert.Single(dialog.GetLogicalDescendants().OfType<Button>(), b => b.IsDefault);
+        save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        return await result;
+    }
+
+    [AvaloniaFact]
+    public async Task ChoosingElasticsearch_ShowsItsPort_TheApiKeyLabel_AndSkipTls()
+    {
+        var (owner, dialog, _) = await Open(null);
+        try
+        {
+            var skipTls = Named<CheckBox>(dialog, "ConnectionSkipTlsVerify");
+            Assert.False(skipTls.IsVisible);                                       // InfluxDB 1.x first: not offered
+
+            Choose(dialog, "Elasticsearch");
+
+            Assert.Equal(9200, (int)Port(dialog).Value!);
+            Assert.True(skipTls.IsVisible);
+            Assert.True(User(dialog).IsVisible);
+            Assert.Contains(dialog.GetLogicalDescendants().OfType<TextBlock>(), t => t.Text == "Password / API key");
+            Assert.Contains("9200", Named<TextBlock>(dialog, "ConnectionHint").Text);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task WithoutAUser_TheSecretIsSavedAsAnApiKey()
+    {
+        var (owner, dialog, result) = await Open(null);
+        try
+        {
+            Choose(dialog, "Elasticsearch");
+            Named<TextBox>(dialog, "ConnectionHost").Text = "search.example.com";
+            User(dialog).Text = "";
+            Named<TextBox>(dialog, "ConnectionSecret").Text = "a2V5OnNlY3JldA==";
+            Named<CheckBox>(dialog, "ConnectionSkipTlsVerify").IsChecked = true;
+            var saved = await Save(dialog, result);
+
+            Assert.NotNull(saved);
+            Assert.Equal(DatabaseKind.Elasticsearch, saved!.Kind);
+            Assert.Equal("a2V5OnNlY3JldA==", saved.Token);
+            Assert.Null(saved.Password);
+            Assert.True(saved.SkipTlsVerify);
+            Assert.Null(saved.Database);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task WithAUser_TheSecretIsThePassword()
+    {
+        var (owner, dialog, result) = await Open(null);
+        try
+        {
+            Choose(dialog, "Elasticsearch");
+            User(dialog).Text = "elastic";
+            Named<TextBox>(dialog, "ConnectionSecret").Text = "changeme";
+            var saved = await Save(dialog, result);
+
+            Assert.Equal("elastic", saved!.Username);
+            Assert.Equal("changeme", saved.Password);
+            Assert.Null(saved.Token);
+            Assert.False(saved.SkipTlsVerify);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task EditingAnApiKeyConnection_ShowsTheKey_AndKeepsSkipTls()
+    {
+        var existing = new DatabaseConnection("1", "es", "localhost", 9200, null, null, true, null, InfluxDbServerVersion.InfluxDb1, "the-key")
+        {
+            Kind = DatabaseKind.Elasticsearch, SkipTlsVerify = true
+        };
+        var (owner, dialog, result) = await Open(existing);
+        try
+        {
+            Assert.Equal("the-key", Named<TextBox>(dialog, "ConnectionSecret").Text);
+            Assert.True(Named<CheckBox>(dialog, "ConnectionSkipTlsVerify").IsChecked);
+            var saved = await Save(dialog, result);
+            Assert.Equal("the-key", saved!.Token);
+            Assert.True(saved.SkipTlsVerify);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task ConvertToQueryDsl_ReplacesTheSqlWithTheSearch()
+    {
+        var handler = new TranslateHandler();
+        var client = new ElasticsearchClient(new DatabaseConnection("es", "es", "localhost", 9200, null, null, false) { Kind = DatabaseKind.Elasticsearch }, handler);
+        var view = new QueryView { Client = client, Database = ElasticsearchClient.IndicesGroup, EditorText = "SELECT host FROM logs WHERE host = 'web-1' LIMIT 10" };
+        var host = new Window { Content = view, Width = 900, Height = 500 };
+        host.Show();
+        try
+        {
+            Pump();
+            Assert.True(view.TranslateButton.IsVisible);
+            Assert.Contains("Convert to Query DSL", view.TranslateButton.Content as string);
+
+            await view.TranslateAsync();
+
+            Assert.StartsWith("GET logs/_search\n{", view.Editor.Text);
+            Assert.Contains("\"host.keyword\"", view.Editor.Text);
+            Assert.Equal("SELECT host FROM logs WHERE host = 'web-1' LIMIT 10", handler.Sql);
+            view.Editor.Undo();
+            Assert.Equal("SELECT host FROM logs WHERE host = 'web-1' LIMIT 10", view.Editor.Text);     // Ctrl+Z brings the SQL back
+        }
+        finally { host.Close(); }
+    }
+
+    [AvaloniaFact]
+    public void OtherDatabases_HaveNoConvertAction()
+    {
+        var view = new QueryView
+        {
+            Client = DatabaseClientFactory.Create(new DatabaseConnection("i", "i", "localhost", 8086, null, null, false)), Database = "telegraf"
+        };
+        var host = new Window { Content = view };
+        host.Show();
+        try
+        {
+            Pump();
+            Assert.False(view.CanTranslate);
+            Assert.False(view.TranslateButton.IsVisible);
+        }
+        finally { host.Close(); }
+    }
+
+    private sealed class TranslateHandler : HttpMessageHandler
+    {
+        public string? Sql { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath != "/_sql/translate") return new HttpResponseMessage(HttpStatusCode.NotFound);
+            Sql = (string?)Newtonsoft.Json.Linq.JObject.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))["query"];
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"size\":10,\"query\":{\"term\":{\"host.keyword\":{\"value\":\"web-1\"}}}}", Encoding.UTF8, "application/json")
+            };
+        }
+    }
+}

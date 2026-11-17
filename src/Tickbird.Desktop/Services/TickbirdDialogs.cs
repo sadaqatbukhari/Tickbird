@@ -243,8 +243,14 @@ public static class TickbirdDialogs
         var port = Ui.Number(existing == null || existing.Port == 0 ? profiles[0].DefaultPort : existing.Port, 1, 65535);
         var database = Ui.Text(existing?.Database);
         var username = Ui.Text(existing?.Username);
-        var secret = Ui.Text(existing != null && existing.Profile.Authentication == AuthenticationStyle.Token ? existing.Token : existing?.Password, password: true);
+        var secret = Ui.Text(existing == null ? null
+            : existing.Profile.Authentication == AuthenticationStyle.Token ? existing.Token
+            : existing.Profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey && !string.IsNullOrEmpty(existing.Token) ? existing.Token
+            : existing.Password, password: true);
         var useSsl = new CheckBox { IsChecked = existing?.UseSsl ?? false, Content = "Use SSL" };
+        // Offered only by databases that honour it for one connection (Elasticsearch); the app-wide setting covers the rest.
+        var skipTls = new CheckBox { Name = "ConnectionSkipTlsVerify", IsChecked = existing?.SkipTlsVerify ?? false, Content = "Skip TLS certificate verification" };
+        ToolTip.SetTip(skipTls, "Accept any certificate from this server, for example the self-signed certificate of a test cluster. Use only on a network you trust.");
         var usernameLabel = new TextBlock { Text = "Username:", VerticalAlignment = VerticalAlignment.Center };
         var secretLabel = new TextBlock { Text = "Password:", VerticalAlignment = VerticalAlignment.Center };
 
@@ -255,8 +261,11 @@ public static class TickbirdDialogs
         {
             var profile = Selected();
             var token = profile.Authentication == AuthenticationStyle.Token;
+            var either = profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey;
             username.IsVisible = !token;
-            secretLabel.Text = token ? "API Token" : "Password";
+            secretLabel.Text = token ? "API Token" : either ? "Password / API key" : "Password";
+            secret.Watermark = either ? "Password, or an API key when the user is empty" : token ? "Enter API token" : "Enter password";
+            skipTls.IsVisible = profile.SupportsSkipTlsVerify;
             // What changes with the database: the Database field (CrateDB has one database), a note, a starting user.
             database.IsVisible = profile.UsesDatabaseName;
             if (parts != null)
@@ -281,24 +290,28 @@ public static class TickbirdDialogs
         DatabaseConnection Build(string id, bool clean = false)
         {
             var profile = Selected();
-            var token = profile.Authentication == AuthenticationStyle.Token;
+            // Elasticsearch: with a user the secret is a password, without one it is an API key.
+            var token = profile.Authentication == AuthenticationStyle.Token
+                        || (profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey && string.IsNullOrWhiteSpace(username.Text));
             var typedPort = clean ? ConnectionAdvisor.PortInHost(host.Text) : null;
             return new DatabaseConnection(id, name.Text ?? "", clean ? ConnectionAdvisor.CleanHost(host.Text) : host.Text ?? "",
                 typedPort ?? (ushort)(port.Value ?? profile.DefaultPort),
                 token ? null : username.Text, token ? null : secret.Text, useSsl.IsChecked == true,
-                profile.UsesDatabaseName && !string.IsNullOrWhiteSpace(database.Text) ? database.Text : null, InfluxDbServerVersion.InfluxDb1, token ? secret.Text : null)
+                profile.UsesDatabaseName && !string.IsNullOrWhiteSpace(database.Text) ? database.Text : null, InfluxDbServerVersion.InfluxDb1,
+                token && !string.IsNullOrEmpty(secret.Text) ? secret.Text : null)
             {
                 Group = SelectedGroup(),
                 Color = colors.Value,
-                Kind = profile.Kind
+                Kind = profile.Kind,
+                SkipTlsVerify = profile.SupportsSkipTlsVerify && skipTls.IsChecked == true
             };
         }
 
         var dialog = new FormDialog(existing == null ? "Create Connection" : "Edit Connection", existing == null ? "Create" : "Save",
             ("Name:", name), ("Group:", groupRow), ("Colour:", colors), ("Server:", server), ("Host:", host), ("Port:", port), ("Database:", database),
-            ("Username:", username), ("Password:", secret), ("", useSsl));
+            ("Username:", username), ("Password:", secret), ("", useSsl), ("", skipTls));
         parts = ConnectionDialogLayout.Apply(dialog, existing == null, name, groupRow, colors, server, host, port, database,
-            username, usernameLabel, secret, secretLabel, useSsl);
+            username, usernameLabel, secret, secretLabel, useSsl, skipTls);
         // The name and host are always required; the chosen database may add its own checks (CrateDB's port 4200 is HTTP).
         dialog.Validate = () => ConnectionAdvisor.FirstError(Build(existing?.Id ?? "validate"));
 
@@ -362,6 +375,7 @@ public static class TickbirdDialogs
                 host.Text = parsed.Host;
                 port.Value = parsed.Port;
                 username.Text = parsed.Username ?? profile.DefaultUsername;
+                if (parsed.Token != null && profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey) username.Text = "";
                 secret.Text = parsed.Token ?? parsed.Password ?? "";
                 database.Text = parsed.Database ?? "";
                 useSsl.IsChecked = parsed.UseSsl;

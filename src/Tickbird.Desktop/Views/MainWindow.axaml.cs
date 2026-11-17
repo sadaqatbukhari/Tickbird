@@ -479,7 +479,7 @@ public partial class MainWindow : Window
         if (clicked.Kind == NodeKind.Measurement)
         {
             e.Handled = true;
-            await Run(() => NewQuery(clicked));
+            await Run(() => OpenMeasurementQuery(clicked));
             return;
         }
         // Double-clicking a connection or database toggles it open, like a standard tree.
@@ -491,7 +491,7 @@ public partial class MainWindow : Window
     public Task OpenNodeAsync(TreeNodeViewModel node)
     {
         Vm.SelectedNode = node;
-        return node.Kind == NodeKind.Measurement ? NewQuery(node) : node.NeedsLoad ? ExpandNodeChildren(node) : Task.CompletedTask;
+        return node.Kind == NodeKind.Measurement ? OpenMeasurementQuery(node) : node.NeedsLoad ? ExpandNodeChildren(node) : Task.CompletedTask;
     }
 
     private void OnTreePointerPressed(object? s, PointerPressedEventArgs e)
@@ -574,7 +574,7 @@ public partial class MainWindow : Window
             TimeFormat = app.Settings.TimeFormat, DateFormat = app.Settings.DateFormat,
             AllowUntrustedSsl = app.Settings.AllowUntrustedSsl,
             Groups = app.Settings.AllGroups().ToList(),
-            Connections = app.Settings.Connections.Select(c => new DatabaseConnection(c.Id, c.Name, c.Host, c.Port, c.Username, null, c.UseSsl, c.Database, c.ServerVersion, null) { Group = c.Group, Color = c.Color, Kind = c.Kind }).ToList()
+            Connections = app.Settings.Connections.Select(c => new DatabaseConnection(c.Id, c.Name, c.Host, c.Port, c.Username, null, c.UseSsl, c.Database, c.ServerVersion, null) { Group = c.Group, Color = c.Color, Kind = c.Kind, SkipTlsVerify = c.SkipTlsVerify }).ToList()
         };
         await File.WriteAllTextAsync(path, JsonConvert.SerializeObject(export, Formatting.Indented));
         Vm.Status = "Settings exported (passwords and tokens are not included).";
@@ -840,6 +840,19 @@ public partial class MainWindow : Window
         OpenQueryTab(connection, node.DatabaseName, QueryText.SampleQuery(connection.Profile, measurement),
             node.Kind == NodeKind.Measurement ? node.Name : null);
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Opening a measurement: a new query for it, which also runs when the database shows data at once (an Elasticsearch
+    /// index shows its first page of documents).
+    /// </summary>
+    private async Task OpenMeasurementQuery(TreeNodeViewModel node)
+    {
+        var connection = node.Connection;
+        var view = OpenQueryTab(connection, node.DatabaseName, QueryText.SampleQuery(connection.Profile, node.Name), node.Name);
+        if (!connection.Profile.OpenRunsSampleQuery) return;
+        await Task.Yield();          // the view must be attached before it can show dialogs on failure
+        await view.ExecuteAsync();
     }
 
     /// <summary>Opens a new, independent query tab with the given text.</summary>
