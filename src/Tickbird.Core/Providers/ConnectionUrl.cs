@@ -4,7 +4,7 @@ namespace Tickbird.Core.Providers;
 
 /// <summary>What a pasted connection string says. A null part was not in the string.</summary>
 public sealed record ParsedConnectionUrl(DatabaseKind Kind, string Host, ushort Port, string? Username, string? Password,
-    string? Database, bool UseSsl, string? Token);
+    string? Database, bool UseSsl, string? Token, string? Fingerprint = null);
 
 /// <summary>
 /// Reads connection strings such as <c>postgresql://app:pw@db.example.com:5432/metrics?sslmode=require</c>,
@@ -29,8 +29,43 @@ public static class ConnectionUrl
         return scheme.All(c => char.IsLetterOrDigit(c) || c is '+' or '.' or '-') && char.IsLetter(scheme[0]) ? scheme.ToLowerInvariant() : null;
     }
 
-    /// <summary>Reads the text, or returns null when it is not a connection string of a database Tickbird knows.</summary>
+    /// <summary>
+    /// Reads the text, or returns null when it is not a connection string of a database Tickbird knows. Several URLs
+    /// (<c>https://server1:9200, https://server2:9200</c>, or a JSON list <c>["https://server1:9200", ...]</c>) are the nodes of
+    /// one cluster, for a database with <see cref="DatabaseProfile.SupportsMultipleHosts"/>: the host becomes
+    /// <c>server1, server2</c> (with each port when they differ) and the rest is read from the first URL.
+    /// </summary>
     public static ParsedConnectionUrl? TryParse(string? text)
+    {
+        var parts = SplitUrls(text);
+        if (parts.Count <= 1) return TryParseOne(parts.Count == 1 ? parts[0] : text);
+
+        var first = TryParseOne(parts[0]);
+        if (first == null || !DatabaseProfiles.Get(first.Kind).SupportsMultipleHosts) return null;
+        var nodes = new List<ParsedConnectionUrl> { first };
+        foreach (var part in parts.Skip(1))
+        {
+            var node = TryParseOne(part);
+            if (node == null) return null;
+            nodes.Add(node);
+        }
+        var samePort = nodes.All(n => n.Port == first.Port);
+        string Bracket(string host) => host.Contains(':') ? "[" + host + "]" : host;
+        var hosts = string.Join(", ", nodes.Select(n => samePort ? Bracket(n.Host) : Bracket(n.Host) + ":" + n.Port.ToString(CultureInfo.InvariantCulture)));
+        return first with { Host = hosts, Fingerprint = nodes.Select(n => n.Fingerprint).FirstOrDefault(f => f != null) };
+    }
+
+    /// <summary>The URLs of a pasted list, without the brackets and quotes of a JSON array.</summary>
+    private static IReadOnlyList<string> SplitUrls(string? text)
+    {
+        var trimmed = (text ?? "").Trim();
+        if (trimmed.StartsWith('[') && trimmed.EndsWith(']')) trimmed = trimmed[1..^1];
+        return trimmed.Split(new[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(part => part.Trim('"', '\''))
+            .Where(part => part.Length > 0).ToList();
+    }
+
+    private static ParsedConnectionUrl? TryParseOne(string? text)
     {
         var scheme = SchemeOf(text);
         if (scheme == null || !Uri.TryCreate(text!.Trim(), UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host)) return null;
@@ -63,13 +98,15 @@ public static class ConnectionUrl
             || (query.TryGetValue("tls", out var tls) && TrueWords.Contains(tls));
 
         if (!query.TryGetValue("token", out var token)) query.TryGetValue("api_key", out token);
+        if (!query.TryGetValue("fingerprint", out var fingerprint)) query.TryGetValue("ca_fingerprint", out fingerprint);
         var tokenLogin = profile.Authentication == AuthenticationStyle.Token;
         // Elasticsearch signs in with a user and password, or with an API key (?api_key=...) when there is no user.
         var eitherLogin = profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey;
         return new ParsedConnectionUrl(profile.Kind, uri.Host.Trim('[', ']'), (ushort)port,
             tokenLogin ? null : user, tokenLogin ? null : password,
             database.Length == 0 ? null : Unescape(database), secure,
-            tokenLogin ? token ?? password : eitherLogin ? token : null);
+            tokenLogin ? token ?? password : eitherLogin ? token : null,
+            profile.SupportsCertificateFingerprint && !string.IsNullOrWhiteSpace(fingerprint) ? fingerprint : null);
     }
 
     private static string Unescape(string text) => Uri.UnescapeDataString(text);

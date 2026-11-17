@@ -251,6 +251,16 @@ public static class TickbirdDialogs
         // Offered only by databases that honour it for one connection (Elasticsearch); the app-wide setting covers the rest.
         var skipTls = new CheckBox { Name = "ConnectionSkipTlsVerify", IsChecked = existing?.SkipTlsVerify ?? false, Content = "Skip TLS certificate verification" };
         ToolTip.SetTip(skipTls, "Accept any certificate from this server, for example the self-signed certificate of a test cluster. Use only on a network you trust.");
+        // Elasticsearch: trust only the certificate (or its CA) with this SHA-256 fingerprint.
+        var fingerprint = Ui.Text(existing?.CertificateFingerprint);
+        fingerprint.Name = "ConnectionFingerprint";
+        fingerprint.Watermark = "AB:CD:EF:... (SHA-256). Empty: check the certificate as usual";
+        var fingerprintRow = new StackPanel
+        {
+            Name = "ConnectionFingerprintRow", Spacing = 4,
+            Children = { new TextBlock { Text = "Certificate fingerprint", FontSize = 12 }, fingerprint }
+        };
+        ToolTip.SetTip(fingerprint, "The SHA-256 fingerprint of the server's certificate or of the CA that signed it. Only a certificate with this fingerprint is accepted, so a self-signed cluster is safe without skipping verification.");
         var usernameLabel = new TextBlock { Text = "Username:", VerticalAlignment = VerticalAlignment.Center };
         var secretLabel = new TextBlock { Text = "Password:", VerticalAlignment = VerticalAlignment.Center };
 
@@ -266,6 +276,7 @@ public static class TickbirdDialogs
             secretLabel.Text = token ? "API Token" : either ? "Password / API key" : "Password";
             secret.Watermark = either ? "Password, or an API key when the user is empty" : token ? "Enter API token" : "Enter password";
             skipTls.IsVisible = profile.SupportsSkipTlsVerify;
+            fingerprintRow.IsVisible = profile.SupportsCertificateFingerprint;
             // What changes with the database: the Database field (CrateDB has one database), a note, a starting user.
             database.IsVisible = profile.UsesDatabaseName;
             if (parts != null)
@@ -303,15 +314,16 @@ public static class TickbirdDialogs
                 Group = SelectedGroup(),
                 Color = colors.Value,
                 Kind = profile.Kind,
-                SkipTlsVerify = profile.SupportsSkipTlsVerify && skipTls.IsChecked == true
+                SkipTlsVerify = profile.SupportsSkipTlsVerify && skipTls.IsChecked == true,
+                CertificateFingerprint = profile.SupportsCertificateFingerprint && !string.IsNullOrWhiteSpace(fingerprint.Text) ? fingerprint.Text.Trim() : null
             };
         }
 
         var dialog = new FormDialog(existing == null ? "Create Connection" : "Edit Connection", existing == null ? "Create" : "Save",
             ("Name:", name), ("Group:", groupRow), ("Colour:", colors), ("Server:", server), ("Host:", host), ("Port:", port), ("Database:", database),
-            ("Username:", username), ("Password:", secret), ("", useSsl), ("", skipTls));
+            ("Username:", username), ("Password:", secret), ("", useSsl), ("", skipTls), ("", fingerprintRow));
         parts = ConnectionDialogLayout.Apply(dialog, existing == null, name, groupRow, colors, server, host, port, database,
-            username, usernameLabel, secret, secretLabel, useSsl, skipTls);
+            username, usernameLabel, secret, secretLabel, useSsl, skipTls, fingerprintRow);
         // The name and host are always required; the chosen database may add its own checks (CrateDB's port 4200 is HTTP).
         dialog.Validate = () => ConnectionAdvisor.FirstError(Build(existing?.Id ?? "validate"));
 
@@ -332,6 +344,8 @@ public static class TickbirdDialogs
         port.ValueChanged += (_, _) => Refresh();
         username.TextChanged += (_, _) => Refresh();
         secret.TextChanged += (_, _) => Refresh();
+        fingerprint.TextChanged += (_, _) => Refresh();
+        useSsl.IsCheckedChanged += (_, _) => Refresh();
         name.TextChanged += (_, _) => ConnectionDialogPanels.RenderAdvice(parts!.Advice, ConnectionAdvisor.Advise(Build(existing?.Id ?? "validate")));
         server.SelectionChanged += (_, _) => Refresh();
         // When the host box is left, a pasted URL or a "host:port" is turned into the plain host name and the port.
@@ -379,6 +393,7 @@ public static class TickbirdDialogs
                 secret.Text = parsed.Token ?? parsed.Password ?? "";
                 database.Text = parsed.Database ?? "";
                 useSsl.IsChecked = parsed.UseSsl;
+                if (parsed.Fingerprint != null) fingerprint.Text = parsed.Fingerprint;
                 clearedByUs = true;
                 parts.Url.Text = "";
                 parts.UrlNote.Text = $"Filled in from the connection string: {profile.DisplayName} on {parsed.Host}:{parsed.Port}.";

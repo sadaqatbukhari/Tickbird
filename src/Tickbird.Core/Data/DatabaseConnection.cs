@@ -104,6 +104,12 @@ namespace Tickbird.Core.Data
         public bool SkipTlsVerify { get; set; }
 
         /// <summary>
+        /// The SHA-256 fingerprint of the server's certificate or of the CA that signed it (hex, colons optional), or null.
+        /// When set, only a certificate with that fingerprint is trusted (Elasticsearch). It is not a secret: a certificate is public.
+        /// </summary>
+        public string? CertificateFingerprint { get; set; }
+
+        /// <summary>
         /// Gets the combined/unified host connection string including protocol and port number for
         /// HTTP API access to the InfluxDB server.
         /// </summary>

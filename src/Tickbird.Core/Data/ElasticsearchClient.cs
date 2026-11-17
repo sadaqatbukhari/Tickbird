@@ -2,6 +2,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -66,13 +69,17 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     {
         UsesDatabaseName = false,
         SupportsSkipTlsVerify = true,
+        SupportsMultipleHosts = true,
+        SupportsCertificateFingerprint = true,
+        ValidateConnection = ValidateFingerprint,
         OpenRunsSampleQuery = true,
         TranslateQueryText = "Convert to Query DSL",
         VersionLabel = "Elasticsearch Version",
         UrlSchemes = new[] { "elasticsearch", "elastic", "es", "http", "https" },
         SignInHint = "Leave the user empty and put an API key in the password box to sign in with an API key. "
                      + "A new Elasticsearch 8 has the user elastic and needs HTTPS (turn on Use SSL, and Skip TLS verification for its self-signed certificate).",
-        ConnectionHint = "Connects to the REST API (port 9200). Sign in with a user and password, or leave the user empty and enter an API key as the password.",
+        ConnectionHint = "Connects to the REST API (port 9200). For a cluster, list its nodes in Host (server1, server2, server3): the next one is used when one is down. "
+                         + "Sign in with a user and password, or leave the user empty and enter an API key as the password.",
         SampleQuery = SampleSearch,
         CompletionExtras = new (string, string, bool)[]
         {
@@ -87,38 +94,128 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         }
     };
 
+    /// <summary>How long connecting to one node may take before the next node is tried.</summary>
+    public static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(10);
+
     private readonly HttpClient http;
-    private readonly bool ownsHttp;
+    private readonly IReadOnlyList<Uri> nodes;
+    private int current;
 
     public ElasticsearchClient(DatabaseConnection connection) : this(connection, null) { }
 
     /// <summary>Creates the client. Tests pass a handler that answers without a server.</summary>
     public ElasticsearchClient(DatabaseConnection connection, HttpMessageHandler? handler) : base(connection)
     {
-        if (handler == null)
-        {
-            var own = new HttpClientHandler();
-            if (connection.SkipTlsVerify || DatabaseClientFactory.AllowUntrustedSsl())
-                own.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
-            handler = own;
-        }
-        http = new HttpClient(handler, disposeHandler: true)
-        {
-            BaseAddress = BaseAddressOf(connection),
-            Timeout = TimeSpan.FromMinutes(5)
-        };
-        ownsHttp = true;
+        nodes = NodesOf(connection);
+        http = new HttpClient(handler ?? CreateHandler(connection), disposeHandler: true) { Timeout = TimeSpan.FromMinutes(5) };
         if (AuthorizationOf(connection) is { } authorization) http.DefaultRequestHeaders.Authorization = authorization;
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
     }
 
-    /// <summary>The address of the REST API: <c>https://host:9200/</c>.</summary>
-    public static Uri BaseAddressOf(DatabaseConnection connection)
+    /// <summary>
+    /// The handler for a real server: connecting to a node gives up after <see cref="ConnectTimeout"/> (so the next node is
+    /// tried soon), and the server certificate is checked against the fingerprint, accepted as is (Skip TLS verification or
+    /// the app-wide setting), or checked as usual.
+    /// </summary>
+    private static SocketsHttpHandler CreateHandler(DatabaseConnection connection)
     {
-        var host = ConnectionAdvisor.CleanHost(connection.Host);
-        if (host.Contains(':') && !host.StartsWith('[')) host = "[" + host + "]";          // IPv6
+        var handler = new SocketsHttpHandler { ConnectCallback = ConnectWithTimeoutAsync, PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
+        var fingerprint = NormalizeFingerprint(connection.CertificateFingerprint);
+        if (fingerprint != null)
+            handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, chain, _) =>
+                MatchesFingerprint(certificate as X509Certificate2, chain, fingerprint);
+        else if (connection.SkipTlsVerify || DatabaseClientFactory.AllowUntrustedSsl())
+            handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true;
+        return handler;
+    }
+
+    private static async ValueTask<Stream> ConnectWithTimeoutAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
+    {
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(ConnectTimeout);
+        try
+        {
+            await socket.ConnectAsync(context.DnsEndPoint, timeout.Token).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            socket.Dispose();
+            throw new SocketException((int)SocketError.TimedOut);        // a node that does not answer: try the next
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The nodes of the connection, in the order they are tried: one per host of the host box (<c>server1, server2:9201</c>),
+    /// each with its own port or the connection's port, over https when Use SSL is on.
+    /// </summary>
+    public static IReadOnlyList<Uri> NodesOf(DatabaseConnection connection)
+    {
         var port = connection.Port == 0 ? HttpPort : connection.Port;
-        return new Uri($"{(connection.UseSsl ? "https" : "http")}://{host}:{port.ToString(CultureInfo.InvariantCulture)}/");
+        var scheme = connection.UseSsl ? "https" : "http";
+        var hosts = ConnectionAdvisor.HostsWithPorts(connection.Host, port);
+        if (hosts.Count == 0) hosts = new[] { (ConnectionAdvisor.CleanHost(connection.Host), port) };
+        return hosts.Select(h =>
+        {
+            var host = h.Host.Contains(':') && !h.Host.StartsWith('[') ? "[" + h.Host + "]" : h.Host;      // IPv6
+            return new Uri($"{scheme}://{host}:{h.Port.ToString(CultureInfo.InvariantCulture)}/");
+        }).ToList();
+    }
+
+    /// <summary>The address of the REST API of the first node: <c>https://host:9200/</c>.</summary>
+    public static Uri BaseAddressOf(DatabaseConnection connection) => NodesOf(connection)[0];
+
+    /// <summary>The node requests go to now: the first one, or the last one that answered after a failover.</summary>
+    public Uri CurrentNode => nodes[Volatile.Read(ref current)];
+
+    /// <summary>
+    /// True when a request failed before it reached the node (it could not be found, connected to or its certificate was not
+    /// accepted), so it is safe to send it to the next node, even a write. An error answer (401, 404...) is not a node failure.
+    /// </summary>
+    public static bool IsUnreachable(HttpRequestException error) =>
+        error.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError or HttpRequestError.SecureConnectionError;
+
+    // ------------------------------------------------------------------ certificate fingerprint
+
+    /// <summary>A fingerprint as hex digits in upper case, without colons, dashes or spaces; null when empty.</summary>
+    public static string? NormalizeFingerprint(string? fingerprint)
+    {
+        if (string.IsNullOrWhiteSpace(fingerprint)) return null;
+        var hex = new string(fingerprint.Where(c => c is not (':' or '-' or ' ' or '\t')).ToArray()).ToUpperInvariant();
+        return hex.Length == 0 ? null : hex;
+    }
+
+    /// <summary>True for a SHA-256 fingerprint: 64 hex digits, colons allowed (<c>AB:CD:…</c>, as openssl and Elasticsearch print it).</summary>
+    public static bool IsValidFingerprint(string? fingerprint) =>
+        NormalizeFingerprint(fingerprint) is { Length: 64 } hex && hex.All(Uri.IsHexDigit);
+
+    /// <summary>
+    /// True when the server's certificate, or a certificate of its chain (the CA that signed it), has the SHA-256 fingerprint.
+    /// The usual checks (a trusted CA, the host name) are replaced by this one, which is what a pinned certificate means.
+    /// </summary>
+    public static bool MatchesFingerprint(X509Certificate2? certificate, X509Chain? chain, string fingerprint)
+    {
+        var wanted = NormalizeFingerprint(fingerprint);
+        if (certificate == null || wanted == null) return false;
+        if (Sha256(certificate) == wanted) return true;
+        return chain != null && chain.ChainElements.Any(element => Sha256(element.Certificate) == wanted);
+    }
+
+    private static string Sha256(X509Certificate2 certificate) => certificate.GetCertHashString(HashAlgorithmName.SHA256);
+
+    /// <summary>The connection checks of the dialog: a fingerprint must be a SHA-256 one, and needs Use SSL.</summary>
+    public static string? ValidateFingerprint(DatabaseConnection connection)
+    {
+        if (string.IsNullOrWhiteSpace(connection.CertificateFingerprint)) return null;
+        if (!IsValidFingerprint(connection.CertificateFingerprint))
+            return "The certificate fingerprint must be a SHA-256 fingerprint: 64 hexadecimal digits (colons are allowed).";
+        return connection.UseSsl ? null : "Turn on Use SSL to check the certificate fingerprint.";
     }
 
     /// <summary>
@@ -139,10 +236,7 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         $"GET {Uri.EscapeDataString(index).Replace("%2A", "*")}/_search\n"
         + "{\n  \"query\": { \"match_all\": {} },\n  \"from\": 0,\n  \"size\": " + SamplePageSize.ToString(CultureInfo.InvariantCulture) + "\n}";
 
-    public void Dispose()
-    {
-        if (ownsHttp) http.Dispose();
-    }
+    public void Dispose() => http.Dispose();
 
     // ------------------------------------------------------------------ tree
 
@@ -390,18 +484,44 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     private async Task<string> SendAsync(HttpMethod method, string path, string? body, string mediaType, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var request = new HttpRequestMessage(method, path);
-        if (body != null)
+        // Start with the node that answered last; move on only when a node cannot be reached (see IsUnreachable).
+        var start = Volatile.Read(ref current);
+        HttpRequestException? unreachable = null;
+        var tried = new List<string>();
+        for (var attempt = 0; attempt < nodes.Count; attempt++)
         {
-            request.Content = new StringContent(body, Encoding.UTF8);
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+            var index = (start + attempt) % nodes.Count;
+            // Joined as text: a path such as "remote:index/_search" (cross-cluster search) must not be read as a URI scheme.
+            using var request = new HttpRequestMessage(method, new Uri(nodes[index].AbsoluteUri + path.TrimStart('/')));
+            if (body != null)
+            {
+                request.Content = new StringContent(body, Encoding.UTF8);
+                request.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+            }
+            HttpResponseMessage response;
+            try
+            {
+                response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (nodes.Count > 1 && IsUnreachable(ex))
+            {
+                unreachable = ex;
+                tried.Add(nodes[index].Authority);
+                continue;
+            }
+            Volatile.Write(ref current, index);
+            using (response)
+            {
+                var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    throw new HttpRequestException($"Elasticsearch request failed ({(int)response.StatusCode} {response.StatusCode}): {ElasticsearchResults.ErrorMessage(text)}",
+                        null, response.StatusCode);
+                return text;
+            }
         }
-        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"Elasticsearch request failed ({(int)response.StatusCode} {response.StatusCode}): {ElasticsearchResults.ErrorMessage(text)}",
-                null, response.StatusCode);
-        return text;
+        // Every node failed: say so, keeping the last error inside so the connection test can explain it.
+        throw new HttpRequestException(unreachable!.HttpRequestError,
+            $"No node of the cluster could be reached ({string.Join(", ", tried)}): {unreachable.Message}", unreachable);
     }
 
     private static bool LooksLikeJson(string text)

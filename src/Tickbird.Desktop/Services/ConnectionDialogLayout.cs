@@ -20,14 +20,14 @@ internal static class ConnectionDialogLayout
 
     internal static Parts Apply(FormDialog dialog, bool creating, TextBox name, Control group, Control colors,
         ComboBox server, TextBox host, NumericUpDown port, TextBox database, TextBox username,
-        TextBlock usernameLabel, TextBox secret, TextBlock secretLabel, CheckBox useSsl, CheckBox? skipTls = null)
+        TextBlock usernameLabel, TextBox secret, TextBlock secretLabel, CheckBox useSsl, CheckBox? skipTls = null, Control? fingerprintRow = null)
     {
         dialog.Width = 520;
         dialog.Background = Brushes.White;
         dialog.Foreground = Ink;
         if (Icons.Get("Connection") is { } icon) dialog.Icon = new WindowIcon(icon);
         dialog.Classes.Add("connectionEditor");
-        foreach (var control in new Control?[] { name, group, colors, server, host, port, database, username, secret, useSsl, skipTls })
+        foreach (var control in new Control?[] { name, group, colors, server, host, port, database, username, secret, useSsl, skipTls, fingerprintRow })
             if (control?.Parent is Panel parent) parent.Children.Remove(control);
         AddStyle(dialog, "TextBox", (TextBox.ForegroundProperty, Ink), (TextBox.FontSizeProperty, 12d),
             (TextBox.MinHeightProperty, 32d), (TextBox.BorderBrushProperty, Brush.Parse("#D4DFEC")),
@@ -149,6 +149,12 @@ internal static class ConnectionDialogLayout
             Section("AUTHENTICATION"), auth, ssl
         } };
         if (skipTls != null) body.Children.Add(skipTls);
+        if (fingerprintRow != null)
+        {
+            fingerprintRow.Margin = new Thickness(0, 12, 0, 0);
+            if (fingerprintRow is Panel { Children.Count: > 0 } row && row.Children[0] is TextBlock label) label.Foreground = Ink;
+            body.Children.Add(fingerprintRow);
+        }
         body.Children.Add(testResult);
         dialog.SetBody(body);
         return new Parts(databaseLabel, hint, url, urlNote, advice, testResult);

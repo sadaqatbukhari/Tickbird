@@ -132,6 +132,57 @@ public class ElasticsearchDesktopTests
     }
 
     [AvaloniaFact]
+    public async Task ACluster_IsSaved_WithItsNodesAndFingerprint()
+    {
+        var (owner, dialog, result) = await Open(null);
+        try
+        {
+            var row = Named<StackPanel>(dialog, "ConnectionFingerprintRow");
+            Assert.False(row.IsVisible);                                            // InfluxDB 1.x first: not offered
+            Choose(dialog, "Elasticsearch");
+            Assert.True(row.IsVisible);
+
+            // Pasting the "urls" of a cluster's config fills the host with every node.
+            Named<TextBox>(dialog, "ConnectionUrl").Text = "[\"https://server1:9200\", \"https://server2:9200\", \"https://server3:9200\"]";
+            Pump();
+            Assert.Equal("server1, server2, server3", Named<TextBox>(dialog, "ConnectionHost").Text);
+            Assert.Equal(9200, (int)Port(dialog).Value!);
+
+            User(dialog).Text = "elastic";
+            Named<TextBox>(dialog, "ConnectionSecret").Text = "pw";
+            var fingerprint = string.Join(":", Enumerable.Repeat("AB", 32));
+            Named<TextBox>(dialog, "ConnectionFingerprint").Text = fingerprint;
+            var saved = await Save(dialog, result);
+
+            Assert.Equal("server1, server2, server3", saved!.Host);
+            Assert.True(saved.UseSsl);
+            Assert.Equal(fingerprint, saved.CertificateFingerprint);
+            Assert.Equal(new[] { "server1", "server2", "server3" }, ElasticsearchClient.NodesOf(saved).Select(n => n.Host));
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task AWrongFingerprint_StopsSaving()
+    {
+        var (owner, dialog, result) = await Open(null);
+        try
+        {
+            Choose(dialog, "Elasticsearch");
+            Named<CheckBox>(dialog, "ConnectionSkipTlsVerify").IsChecked = false;
+            dialog.GetLogicalDescendants().OfType<ToggleSwitch>().Single().IsChecked = true;      // Use SSL
+            Named<TextBox>(dialog, "ConnectionFingerprint").Text = "AB:CD";
+            Pump();
+            var save = Assert.Single(dialog.GetLogicalDescendants().OfType<Button>(), b => b.IsDefault);
+            save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Pump();
+            Assert.False(result.IsCompleted);                                       // the dialog stays open with the error
+            Assert.Contains(dialog.GetLogicalDescendants().OfType<TextBlock>(), t => t.Text?.Contains("64 hexadecimal digits") == true);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task ConvertToQueryDsl_ReplacesTheSqlWithTheSearch()
     {
         var handler = new TranslateHandler();

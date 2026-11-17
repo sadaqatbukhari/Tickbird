@@ -204,6 +204,18 @@ public sealed class DatabaseProfile
     public bool SupportsSkipTlsVerify { get; init; }
 
     /// <summary>
+    /// True when the host box may list several nodes of a cluster (<c>server1, server2, server3</c>). The client tries them
+    /// in order and moves to the next when one cannot be reached.
+    /// </summary>
+    public bool SupportsMultipleHosts { get; init; }
+
+    /// <summary>
+    /// True when the connection dialog offers a certificate fingerprint (<see cref="DatabaseConnection.CertificateFingerprint"/>):
+    /// a server certificate is then trusted when it, or a certificate of its chain, has that SHA-256 fingerprint.
+    /// </summary>
+    public bool SupportsCertificateFingerprint { get; init; }
+
+    /// <summary>
     /// True when opening a measurement (double-click in the tree) also runs its starter query, so the data shows at once
     /// (Elasticsearch: the first page of an index's documents). Otherwise the query only opens.
     /// </summary>

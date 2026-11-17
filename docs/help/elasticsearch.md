@@ -24,6 +24,34 @@ A connection string works too: `https://elastic:secret@search.example.com:9200` 
 
 **Skip TLS certificate verification** applies to this connection only; *Settings › Allow untrusted certificates* applies to all.
 
+### A cluster of several nodes
+
+List the nodes in **Host**, separated by commas: `server1, server2, server3`. A node may have its own port
+(`server1, server2:9201`); the others use the **Port** box. Requests go to the first node; when a node cannot be reached
+(no answer within 10 seconds, connection refused, unknown host or a refused certificate), the next one is tried and then kept.
+A wrong password or any other error answer is not a reason to change node, and a request that may have reached a node is
+never sent again, so a write is not repeated. **Test connection** reports which nodes did not answer.
+
+Pasting the nodes' URLs in the **URL** box fills in the host list, for example the `urls` of a config file:
+
+```
+["https://server1:9200", "https://server2:9200", "https://server3:9200"]
+```
+
+### Certificate fingerprint
+
+With **Use SSL** on, enter the SHA-256 fingerprint of the cluster's certificate, or of the CA that signed it, in
+**Certificate fingerprint** (`AB:CD:…` or plain hex). Only a certificate with that fingerprint, or one whose chain (as the server sends it) includes that CA, is
+then accepted. This trusts a self-signed cluster without **Skip TLS certificate verification** and without installing the
+CA. When a fingerprint is set, it is used instead of the skip option. To read it:
+
+```bash
+openssl s_client -connect server1:9200 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+```
+
+or, for the CA, on a node: `openssl x509 -in config/certs/http_ca.crt -noout -fingerprint -sha256` (Elasticsearch 8 also prints
+it when it first starts). A connection string can carry it as `?fingerprint=…`.
+
 ## 2. What you see in the tree
 
 | Tree item | Is |

@@ -68,6 +68,9 @@ public static class ConnectionHints
                 return ($"No server was found for \"{connection.Host}\".", "Check the host name for typing mistakes.");
             case SocketException { SocketErrorCode: SocketError.TimedOut } or TimeoutException or OperationCanceledException:
                 return ($"{address} did not answer in time.", "Check the host and port, and that no firewall blocks the connection.");
+            case AuthenticationException when !string.IsNullOrWhiteSpace(connection.CertificateFingerprint):
+                return ("The server's certificate does not match the certificate fingerprint.",
+                    "Check the fingerprint: it is the SHA-256 fingerprint of the server's certificate or of the CA that signed it (Elasticsearch prints the CA's when it first starts).");
             case AuthenticationException:
                 return ("The secure connection (TLS) could not be set up.",
                     "Turn Use SSL off for a local server, or allow untrusted certificates in Settings for a self-signed one.");
@@ -87,7 +90,12 @@ public static class ConnectionHints
 
     private static string Capitalise(string text) => text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
 
-    public static string AddressOf(DatabaseConnection connection) => $"{AdvisorHost(connection)}:{(connection.Port == 0 ? connection.Profile.DefaultPort : connection.Port)}";
+    public static string AddressOf(DatabaseConnection connection)
+    {
+        var port = connection.Port == 0 ? connection.Profile.DefaultPort : connection.Port;
+        var hosts = ConnectionAdvisor.HostsWithPorts(connection.Host, port);
+        return hosts.Count > 1 ? string.Join(", ", hosts.Select(h => $"{h.Host}:{h.Port}")) : $"{AdvisorHost(connection)}:{port}";
+    }
 
     private static string AdvisorHost(DatabaseConnection connection) => ConnectionAdvisor.CleanHost(connection.Host);
 
@@ -145,6 +153,15 @@ public sealed class ConnectionDiagnostics : IConnectionTester
         var steps = new List<DiagnosticStep>();
         string? hint = null;
 
+        // A cluster given as several nodes: the first node that answers is enough, as the client fails over the same way.
+        var nodes = profile.SupportsMultipleHosts ? ConnectionAdvisor.HostsWithPorts(connection.Host, port) : Array.Empty<(string Host, ushort Port)>();
+        if (nodes.Count > 1)
+        {
+            if (!await ReachAnyNodeAsync(steps, nodes, connection, cancellationToken, h => hint = h).ConfigureAwait(false))
+                return Skipped(steps, hint, "Sign in");
+            return await SignInAsync(steps, connection, profile, cancellationToken).ConfigureAwait(false);
+        }
+
         // 1. the host name
         if (System.Net.IPAddress.TryParse(host, out _)) steps.Add(new("Host found", StepStatus.Ok, "An IP address", TimeSpan.Zero));
         else if (!await StepAsync(steps, "Host found", host, token => resolve(host, token), connection, cancellationToken, h => hint = h).ConfigureAwait(false))
@@ -154,7 +171,52 @@ public sealed class ConnectionDiagnostics : IConnectionTester
         if (!await StepAsync(steps, "Port open", $"{host}:{port}", token => connect(host, port, token), connection, cancellationToken, h => hint = h).ConfigureAwait(false))
             return Skipped(steps, hint, "Sign in");
 
-        // 3. sign in and read the databases
+        return await SignInAsync(steps, connection, profile, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Finds and opens the nodes in turn until one answers, giving "Host found" and "Port open" for it. The detail says which
+    /// nodes did not answer, so a node that is down is visible even though the connection works.
+    /// </summary>
+    private async Task<bool> ReachAnyNodeAsync(List<DiagnosticStep> steps, IReadOnlyList<(string Host, ushort Port)> nodes,
+        DatabaseConnection connection, CancellationToken cancellationToken, Action<string?> setHint)
+    {
+        var failed = new List<string>();
+        Exception? last = null;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var (host, port) in nodes)
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(StepTimeout);
+                if (!System.Net.IPAddress.TryParse(host, out _)) await resolve(host, timeout.Token).ConfigureAwait(false);
+                var found = watch.Elapsed;
+                await connect(host, port, timeout.Token).ConfigureAwait(false);
+                var down = failed.Count == 0 ? "" : $" ({string.Join(", ", failed)} did not answer)";
+                steps.Add(new("Host found", StepStatus.Ok, host + down, found));
+                steps.Add(new("Port open", StepStatus.Ok, $"{host}:{port}", watch.Elapsed - found));
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                failed.Add($"{host}:{port}");
+                last = ex;
+            }
+        }
+        var (detail, hint) = ConnectionHints.Explain(last!, connection);
+        steps.Add(new("Host found", StepStatus.Failed, $"No node answered ({string.Join(", ", failed)}). {detail}", watch.Elapsed));
+        steps.Add(new("Port open", StepStatus.Skipped, "Not tried", TimeSpan.Zero));
+        setHint(hint);
+        return false;
+    }
+
+    /// <summary>3. sign in and read the databases.</summary>
+    private async Task<DiagnosticReport> SignInAsync(List<DiagnosticStep> steps, DatabaseConnection connection, DatabaseProfile profile,
+        CancellationToken cancellationToken)
+    {
+        string? hint = null;
         IReadOnlyList<string> databases = Array.Empty<string>();
         string? version = null;
         var latency = TimeSpan.Zero;
