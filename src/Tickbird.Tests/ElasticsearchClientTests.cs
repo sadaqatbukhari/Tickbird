@@ -66,12 +66,12 @@ public class ElasticsearchSettingsTests
         var profile = ElasticsearchClient.Profile;
         foreach (var supported in new[] { DatabaseCapabilities.FieldKeys, DatabaseCapabilities.TagKeys, DatabaseCapabilities.TagValues,
                      DatabaseCapabilities.Diagnostics, DatabaseCapabilities.TranslateQuery, DatabaseCapabilities.Statistics,
-                     DatabaseCapabilities.EditRecords, DatabaseCapabilities.InsertRecords, DatabaseCapabilities.DeleteRecords })
+                     DatabaseCapabilities.EditRecords, DatabaseCapabilities.InsertRecords, DatabaseCapabilities.DeleteRecords,
+                     DatabaseCapabilities.RunningQueries })
             Assert.True(profile.Supports(supported), supported.ToString());
         foreach (var missing in new[] { DatabaseCapabilities.RetentionPolicies, DatabaseCapabilities.ContinuousQueries, DatabaseCapabilities.Backfill,
                      DatabaseCapabilities.Users, DatabaseCapabilities.Privileges, DatabaseCapabilities.CreateDatabase, DatabaseCapabilities.DropDatabase,
-                     DatabaseCapabilities.Series, DatabaseCapabilities.DropSeries, DatabaseCapabilities.DropMeasurement, DatabaseCapabilities.WriteData,
-                     DatabaseCapabilities.RunningQueries })
+                     DatabaseCapabilities.Series, DatabaseCapabilities.DropSeries, DatabaseCapabilities.DropMeasurement, DatabaseCapabilities.WriteData })
             Assert.False(profile.Supports(missing), missing.ToString());
         // Only Elasticsearch converts queries; the others keep their commands as they were.
         foreach (var other in Enum.GetValues<DatabaseKind>().Where(k => k != DatabaseKind.Elasticsearch).Select(DatabaseProfiles.Get))
@@ -468,7 +468,7 @@ public class ElasticsearchClientTests
     public async Task TheTree_HasIndicesAliasesAndDataStreams_AfterSigningIn()
     {
         var fake = new FakeElasticsearch().On("GET", "/", ElasticsearchSettingsTests.Info);
-        Assert.Equal(new[] { "Indices", "Aliases", "Data Streams" }, await Client(fake).GetDatabaseNamesAsync());
+        Assert.Equal(new[] { "Indices", "Aliases", "Data Streams", "Index Templates" }, await Client(fake).GetDatabaseNamesAsync());
         Assert.Equal("/", fake.Requests.Single().PathAndQuery);         // a wrong password fails here, so Test connection reports it
     }
 

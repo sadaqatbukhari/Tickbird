@@ -44,14 +44,16 @@ public sealed class RunningQueriesView : ListRequestView
             .OrderByDescending(q => Tickbird.Core.Query.DurationText.ToMilliseconds(q.Duration) ?? -1)
             .ThenBy(q => q.PID)
             .ToList();
-        return new TableData(new[] { "PID", "Duration", "Database", "Query" },
-            queries.Select(q => (IReadOnlyList<string?>)new[] { q.PID.ToString(), q.Duration, q.Database, q.Query }).ToList());
+        // Ids that are not process numbers (Elasticsearch tasks: node:1234) get a plainer header.
+        var idHeader = queries.Any(q => q.Id != q.PID.ToString()) ? "ID" : "PID";
+        return new TableData(new[] { idHeader, "Duration", "Database", "Query" },
+            queries.Select(q => (IReadOnlyList<string?>)new[] { q.Id, q.Duration, q.Database, q.Query }).ToList());
     }
 
     private async Task KillAsync()
     {
-        var pid = (Grid.SelectedItem as GridRow)?[1];
-        if (!int.TryParse(pid, out var id) || OwnerWindow == null) return;
+        var id = (Grid.SelectedItem as GridRow)?[1];
+        if (string.IsNullOrWhiteSpace(id) || OwnerWindow == null) return;
         if (!await Dialogs.ConfirmAsync(OwnerWindow, "Confirm Kill", $"Kill query {id}?")) return;
         var response = await Client.KillQueryAsync(id);
         if (!response.Success) await ShowError(response.Body);

@@ -50,4 +50,7 @@ public sealed record ObjectAction(string Id, string Title, string Icon)
 
     /// <summary>True when the action removes the object itself, so its node is closed afterwards.</summary>
     public bool RemovesObject { get; init; }
+
+    /// <summary>True for the action a double-click on the object runs (it has a <see cref="Query"/>), instead of the starter query.</summary>
+    public bool OpensOnDoubleClick { get; init; }
 }

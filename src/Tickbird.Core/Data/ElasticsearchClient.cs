@@ -37,6 +37,9 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     /// <summary>The tree group listing the data streams.</summary>
     public const string DataStreamsGroup = "Data Streams";
 
+    /// <summary>The tree group listing the index templates (composable templates, <c>_index_template</c>).</summary>
+    public const string TemplatesGroup = "Index Templates";
+
     /// <summary>The default HTTP port of Elasticsearch.</summary>
     public const ushort HttpPort = 9200;
 
@@ -55,7 +58,7 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     private const DatabaseCapabilities Capabilities =
         DatabaseCapabilities.TagKeys | DatabaseCapabilities.TagValues | DatabaseCapabilities.FieldKeys
         | DatabaseCapabilities.Diagnostics | DatabaseCapabilities.TranslateQuery | DatabaseCapabilities.Statistics
-        | DatabaseCapabilities.AllRecordOperations;
+        | DatabaseCapabilities.AllRecordOperations | DatabaseCapabilities.RunningQueries;
 
     /// <summary>How Elasticsearch looks in the app.</summary>
     public static readonly DatabaseProfile Profile = new(DatabaseKind.Elasticsearch, "Elasticsearch", HttpPort, isSql: true,
@@ -247,7 +250,7 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     public override async Task<IEnumerable<string>> GetDatabaseNamesAsync()
     {
         await GetJsonAsync("").ConfigureAwait(false);
-        return new[] { IndicesGroup, AliasesGroup, DataStreamsGroup };
+        return new[] { IndicesGroup, AliasesGroup, DataStreamsGroup, TemplatesGroup };
     }
 
     public override async Task<IEnumerable<string>> GetMeasurementNamesAsync(string database)
@@ -258,6 +261,8 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
                 return (await GetAliasesAsync().ConfigureAwait(false)).Keys.OrderBy(n => n, StringComparer.Ordinal).ToList();
             case DataStreamsGroup:
                 return (await GetDataStreamsAsync().ConfigureAwait(false)).Keys.OrderBy(n => n, StringComparer.Ordinal).ToList();
+            case TemplatesGroup:
+                return await GetTemplateNamesAsync().ConfigureAwait(false);
             default:
                 var json = await GetJsonAsync("_cat/indices?format=json&h=index&s=index").ConfigureAwait(false);
                 return (json as JArray ?? new JArray()).Select(i => (string?)i["index"])
@@ -302,6 +307,22 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         return result;
     }
 
+    /// <summary>The index templates. Empty on a server without composable templates (before 7.8).</summary>
+    private async Task<IReadOnlyList<string>> GetTemplateNamesAsync()
+    {
+        JToken json;
+        try { json = await GetJsonAsync("_index_template").ConfigureAwait(false); }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.BadRequest or HttpStatusCode.MethodNotAllowed)
+        {
+            return Array.Empty<string>();
+        }
+        return (json["index_templates"] as JArray ?? new JArray()).Select(t => (string?)t["name"])
+            .Where(n => !string.IsNullOrEmpty(n) && !IsHidden(n)).Select(n => n!).OrderBy(n => n, StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>Templates describe indices to come; they hold no documents, mapping or fields to query.</summary>
+    public override bool HoldsData(string database) => database != TemplatesGroup;
+
     // ------------------------------------------------------------------ fields
 
     public override async Task<IEnumerable<FieldKey>> GetFieldKeysAsync(string database, string measurement)
@@ -340,6 +361,7 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     /// </summary>
     public override async Task<IReadOnlyList<MeasurementSchema>> GetDatabaseSchemaAsync(string database)
     {
+        if (database == TemplatesGroup) return Array.Empty<MeasurementSchema>();
         var mapping = await GetJsonAsync("_mapping?expand_wildcards=all").ConfigureAwait(false) as JObject ?? new JObject();
         Dictionary<string, List<string>> members = database switch
         {
@@ -546,7 +568,8 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
             Refresh = "refresh", Flush = "flush", ClearCache = "clear-cache", ForceMerge = "forcemerge",
             Open = "open", Close = "close", ReadOnly = "read-only", Writable = "writable",
             DeleteDocuments = "delete-documents", DeleteIndex = "delete-index",
-            Rollover = "rollover", DeleteDataStream = "delete-data-stream";
+            Rollover = "rollover", DeleteDataStream = "delete-data-stream",
+            CreateTemplate = "create-template", DeleteTemplate = "delete-template";
     }
 
     public override IReadOnlyList<ObjectAction> GetObjectActions(string database, string measurement)
@@ -570,6 +593,19 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
                         Reloads = new[] { AliasesGroup }
                     }
                 },
+                TemplatesGroup => new[]
+                {
+                    new ObjectAction(Actions.CreateTemplate, "Create Template…", "CreateDatabase")
+                    {
+                        Inputs = new[]
+                        {
+                            new ObjectActionInput("name", "Name"), new ObjectActionInput("patterns", "Index patterns (comma separated)"),
+                            new ObjectActionInput("priority", "Priority", "100"), new ObjectActionInput("shards", "Primary shards", "", Required: false),
+                            new ObjectActionInput("replicas", "Replicas", "", Required: false)
+                        },
+                        Reloads = new[] { TemplatesGroup }
+                    }
+                },
                 _ => Array.Empty<ObjectAction>()
             };
 
@@ -585,6 +621,18 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
                         StartsGroup = true, Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Remove",
                         ConfirmMessage = $"Remove the alias \"{measurement}\" from every index it points at? The indices and their documents stay.",
                         Reloads = new[] { AliasesGroup }, RemovesObject = true
+                    }
+                };
+            case TemplatesGroup:
+                return new[]
+                {
+                    new ObjectAction("show-template", "Show Template", "Series") { Query = $"GET _index_template/{path}", OpensOnDoubleClick = true },
+                    new ObjectAction("simulate-template", "Show Resulting Settings", "Stats") { Query = $"POST _index_template/_simulate/{path}" },
+                    new ObjectAction(Actions.DeleteTemplate, "Delete Template", "DropMeasurement")
+                    {
+                        StartsGroup = true, Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Delete",
+                        ConfirmMessage = $"Delete the index template \"{measurement}\"? Indices made from it keep their settings; new indices no longer get them.",
+                        Reloads = new[] { TemplatesGroup }, RemovesObject = true
                     }
                 };
             case DataStreamsGroup:
@@ -723,11 +771,40 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
             case Actions.Rollover:
                 return await CommandAsync(HttpMethod.Post, path + "/_rollover", null,
                     answer => $"{name} now writes to {(string?)answer["new_index"]}.", cancellationToken).ConfigureAwait(false);
+            case Actions.CreateTemplate:
+                return await CreateTemplateAsync(Input("name"), Input("patterns"), Input("priority"), Input("shards"), Input("replicas"), cancellationToken).ConfigureAwait(false);
+            case Actions.DeleteTemplate:
+                return await CommandAsync(HttpMethod.Delete, "_index_template/" + path, null, _ => $"Index template {name} was deleted.", cancellationToken).ConfigureAwait(false);
             case Actions.DeleteDataStream:
                 return await CommandAsync(HttpMethod.Delete, "_data_stream/" + path, null, _ => $"Data stream {name} was deleted.", cancellationToken).ConfigureAwait(false);
             default:
                 return Failed($"Unknown command {actionId}.");
         }
+    }
+
+    private async Task<CommandResult> CreateTemplateAsync(string name, string patterns, string priority, string shards, string replicas,
+        CancellationToken cancellationToken)
+    {
+        if (ElasticsearchDocuments.WhyNotIndexName(name) is { } why) return Failed(why.Replace("index", "template", StringComparison.Ordinal));
+        var list = patterns.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (list.Length == 0) return Failed("Enter the index patterns the template applies to, for example logs-*.");
+        if (!int.TryParse(priority, NumberStyles.Integer, CultureInfo.InvariantCulture, out var order) || order < 0)
+            return Failed("Priority must be a whole number of at least 0.");
+        var settings = new JObject();
+        if (shards.Length > 0)
+        {
+            if (!int.TryParse(shards, NumberStyles.Integer, CultureInfo.InvariantCulture, out var count) || count < 1) return Failed("Primary shards must be a whole number of at least 1.");
+            settings["number_of_shards"] = count;
+        }
+        if (replicas.Length > 0)
+        {
+            if (!int.TryParse(replicas, NumberStyles.Integer, CultureInfo.InvariantCulture, out var count) || count < 0) return Failed("Replicas must be a whole number of at least 0.");
+            settings["number_of_replicas"] = count;
+        }
+        var body = new JObject { ["index_patterns"] = new JArray(list), ["priority"] = order, ["template"] = new JObject { ["settings"] = settings } };
+        // create=true: an existing template of that name is not replaced.
+        return await CommandAsync(HttpMethod.Put, $"_index_template/{EscapePath(name)}?create=true", body.ToString(Formatting.None),
+            _ => $"Index template {name} was created for {string.Join(", ", list)}.", cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Sends a change and describes the answer; an error answer becomes a failed result with its message.</summary>
@@ -751,12 +828,66 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
 
     private static CommandResult Failed(string message) => new(message, HttpStatusCode.BadRequest, false);
 
+    // ------------------------------------------------------------------ tasks (Show Queries)
+
+    /// <summary>
+    /// The tasks running in the cluster (<c>_tasks</c>): searches, reindexing, force merges, snapshots... The Database column
+    /// holds the action (<c>indices:data/read/search</c>); the Query column the description, and whether it can be cancelled.
+    /// </summary>
+    public override async Task<IEnumerable<RunningQuery>> GetRunningQueriesAsync()
+    {
+        var json = await GetJsonAsync("_tasks?detailed=true&group_by=none").ConfigureAwait(false);
+        return TasksOf(json);
+    }
+
+    /// <summary>The tasks of a <c>_tasks?group_by=none</c> answer, longest running first (exposed for tests).</summary>
+    public static IReadOnlyList<RunningQuery> TasksOf(JToken json) =>
+        (json["tasks"] as JArray ?? new JArray()).OfType<JObject>()
+            .Select(task =>
+            {
+                var id = $"{(string?)task["node"]}:{(long?)task["id"]}";
+                var description = (string?)task["description"] ?? "";
+                var cancellable = (bool?)task["cancellable"] == true;
+                var query = (cancellable ? "" : "[cannot be cancelled] ") + (description.Length > 0 ? description : (string?)task["type"] ?? "");
+                return (Nanos: (long?)task["running_time_in_nanos"] ?? 0, Query: new RunningQuery(id, (string?)task["action"] ?? "", Duration((long?)task["running_time_in_nanos"] ?? 0), query));
+            })
+            .OrderByDescending(t => t.Nanos).Select(t => t.Query).ToList();
+
+    /// <summary>A running time as the Show Queries view reads it: <c>850ms</c>, <c>12.5s</c>, <c>3m20s</c>, <c>2h5m</c>.</summary>
+    public static string Duration(long nanos)
+    {
+        var time = TimeSpan.FromTicks(nanos / 100);
+        if (time.TotalSeconds < 1) return Math.Round(time.TotalMilliseconds).ToString("0", CultureInfo.InvariantCulture) + "ms";
+        if (time.TotalMinutes < 1) return time.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture) + "s";
+        if (time.TotalHours < 1) return $"{(int)time.TotalMinutes}m{time.Seconds}s";
+        return $"{(int)time.TotalHours}h{time.Minutes}m";
+    }
+
+    /// <summary>
+    /// Cancels a task (<c>POST _tasks/node:id/_cancel</c>). Elasticsearch answers 200 even when the task could not be cancelled
+    /// (it had finished, or cannot be cancelled), with the reason in <c>node_failures</c> or <c>task_failures</c>.
+    /// </summary>
+    public override async Task<CommandResult> KillQueryAsync(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !id.Contains(':')) return Failed($"{id} is not a task id (node:number).");
+        try
+        {
+            var answer = await SendJsonAsync(HttpMethod.Post, $"_tasks/{Uri.EscapeDataString(id)}/_cancel", null).ConfigureAwait(false);
+            var failure = (answer["task_failures"] as JArray)?.FirstOrDefault() ?? (answer["node_failures"] as JArray)?.FirstOrDefault();
+            if (failure != null)
+                return Failed($"Task {id} was not cancelled: {(string?)failure["reason"]?["reason"] ?? (string?)failure["caused_by"]?["reason"] ?? failure.ToString(Formatting.None)}");
+            return new CommandResult($"Task {id} was cancelled.", HttpStatusCode.OK, true);
+        }
+        catch (HttpRequestException ex) { return new CommandResult(ex.Message, ex.StatusCode ?? HttpStatusCode.ServiceUnavailable, false); }
+    }
+
     // ------------------------------------------------------------------ statistics (the cluster dashboard)
 
     /// <summary>
     /// The cluster at a glance, as the Statistics view shows it: a Cluster summary (health, nodes, documents, storage, heap,
-    /// disk), the Nodes (role, CPU, heap, disk, load) and the Indices (health, status, documents, size). A part the user may
-    /// not read says so instead of failing the whole view.
+    /// disk), the Nodes (role, CPU, heap, disk, load), the Disk Allocation of each node, the Indices (health, status,
+    /// documents, size), the Shards (state, node, why unassigned) and the Shard Recovery. A part the user may not read says
+    /// so instead of failing the whole view.
     /// </summary>
     public override async Task<ServerStats> GetStatsAsync()
     {
@@ -764,8 +895,16 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         stats.Custom["Cluster"] = new[] { await PartAsync("Cluster", ClusterSummaryAsync).ConfigureAwait(false) };
         stats.Custom["Nodes"] = new[] { await PartAsync("Nodes", () => CatAsync("Nodes",
             "_cat/nodes?format=json&h=name,ip,node.role,master,cpu,heap.percent,ram.percent,disk.used_percent,load_1m,uptime,version&s=name")).ConfigureAwait(false) };
+        stats.Custom["Disk Allocation"] = new[] { await PartAsync("Disk Allocation", () => CatAsync("Disk Allocation",
+            "_cat/allocation?format=json&h=node,host,shards,disk.indices,disk.used,disk.avail,disk.total,disk.percent&s=node")).ConfigureAwait(false) };
         stats.Custom["Indices"] = new[] { await PartAsync("Indices", () => CatAsync("Indices",
             "_cat/indices?format=json&h=index,health,status,pri,rep,docs.count,docs.deleted,store.size,pri.store.size,creation.date.string&s=index",
+            row => !IsHidden((string?)row["index"] ?? ""))).ConfigureAwait(false) };
+        stats.Custom["Shards"] = new[] { await PartAsync("Shards", () => CatAsync("Shards",
+            "_cat/shards?format=json&h=index,shard,prirep,state,docs,store,node,ip,unassigned.reason&s=index,shard,prirep",
+            row => !IsHidden((string?)row["index"] ?? ""))).ConfigureAwait(false) };
+        stats.Custom["Shard Recovery"] = new[] { await PartAsync("Shard Recovery", () => CatAsync("Shard Recovery",
+            "_cat/recovery?format=json&h=index,shard,type,stage,time,source_node,target_node,files_percent,bytes_percent,translog_ops_percent&s=index,shard",
             row => !IsHidden((string?)row["index"] ?? ""))).ConfigureAwait(false) };
         return stats;
     }
@@ -950,10 +1089,7 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         Unsupported<IEnumerable<string>>("Series are an InfluxDB concept.");
     public override Task<CommandResult> DropSeriesAsync(string database, string measurement = null) =>
         Unsupported<CommandResult>("Series are an InfluxDB concept.");
-    public override Task<IEnumerable<RunningQuery>> GetRunningQueriesAsync() =>
-        Unsupported<IEnumerable<RunningQuery>>("Use GET _tasks?actions=*search&detailed from a query tab.");
-    public override Task<CommandResult> KillQueryAsync(int pid) =>
-        Unsupported<CommandResult>("Use POST _tasks/<task id>/_cancel from a query tab.");
+    public override Task<CommandResult> KillQueryAsync(int pid) => KillQueryAsync(pid.ToString(CultureInfo.InvariantCulture));
     public override Task<IEnumerable<ContinuousQuery>> GetContinousQueriesAsync(string database) =>
         Unsupported<IEnumerable<ContinuousQuery>>("Continuous queries are an InfluxDB concept (Elasticsearch has transforms).");
     public override Task<CommandResult> CreateContinuousQueryAsync(ContinuousQueryParams cqParams) =>

@@ -179,10 +179,69 @@ public sealed class ElasticsearchAdminDesktopTests : IDisposable
         finally { window.Close(); }
     }
 
+    private static TreeNodeViewModel AddTemplate(TreeNodeViewModel indices, string name)
+    {
+        var root = indices.Parent!;
+        var templates = new TreeNodeViewModel(ElasticsearchClient.TemplatesGroup, NodeKind.Database, root);
+        var template = new TreeNodeViewModel(name, NodeKind.Measurement, templates);
+        templates.Children.Add(template);
+        root.Children.Add(templates);
+        return template;
+    }
+
+    [AvaloniaFact]
+    public void ATemplate_HasOnlyItsOwnCommands()
+    {
+        var (window, vm, _, indices, _) = Create();
+        try
+        {
+            var headers = OpenMenu(window, vm, AddTemplate(indices, "orders")).Select(Header).ToList();
+            Assert.Equal(new[] { "Show Template", "Show Resulting Settings", "Delete Template" }, headers);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task DoubleClickingATemplate_ShowsItsDefinition()
+    {
+        var (window, vm, server, indices, _) = Create();
+        try
+        {
+            var template = AddTemplate(indices, "orders");
+            vm.SelectedNode = template;
+            await window.OpenNodeAsync(template);
+            Pump();
+            var query = Assert.IsType<QueryView>(vm.Tabs.Last().Content);
+            Assert.Equal("GET _index_template/orders", query.EditorText);
+            Assert.Contains(("GET", "/_index_template/orders"), server.Requests);
+        }
+        finally { window.Close(); }
+    }
+
+    // ------------------------------------------------------------------ tasks
+
+    [AvaloniaFact]
+    public async Task ShowQueries_ListsTheTasks_ByTheirId()
+    {
+        var view = new RunningQueriesView { Client = new ElasticsearchClient(Connection(), new Answers()) };
+        var host = new Window { Content = view, Width = 900, Height = 500 };
+        host.Show();
+        try
+        {
+            await view.ExecuteAsync();
+            Pump();
+            var grid = view.GetLogicalDescendants().OfType<DataGrid>().First();
+            Assert.Contains("ID", grid.Columns.Select(c => c.Header as string));
+            var rows = grid.ItemsSource!.Cast<object>().ToList();
+            Assert.Single(rows);
+        }
+        finally { host.Close(); }
+    }
+
     // ------------------------------------------------------------------ the dashboard
 
     [AvaloniaFact]
-    public async Task TheStatisticsView_ShowsCluster_Nodes_AndIndices()
+    public async Task TheStatisticsView_ShowsTheClusterNodesIndicesAndShards()
     {
         var view = new StatsView { Client = new ElasticsearchClient(Connection(), new Answers()) };
         var host = new Window { Content = view, Width = 900, Height = 500 };
@@ -192,7 +251,7 @@ public sealed class ElasticsearchAdminDesktopTests : IDisposable
             await view.ExecuteAsync();
             Pump();
             var categories = view.GetLogicalDescendants().OfType<ComboBox>().First();
-            Assert.Equal(new[] { "Cluster", "Nodes", "Indices" }, categories.ItemsSource!.Cast<string>());
+            Assert.Equal(new[] { "Cluster", "Nodes", "Disk Allocation", "Indices", "Shards", "Shard Recovery" }, categories.ItemsSource!.Cast<string>());
             Assert.Equal("Cluster", categories.SelectedItem);
         }
         finally { host.Close(); }
@@ -212,6 +271,7 @@ public sealed class ElasticsearchAdminDesktopTests : IDisposable
                 "/_cluster/stats" => """{"indices":{"count":1,"docs":{"count":5}}}""",
                 "/_cat/nodes" => """[{"name":"node-1"}]""",
                 "/_cat/indices" => """[{"index":"orders","health":"green"}]""",
+                "/_tasks" => """{"tasks":[{"node":"n1","id":7,"action":"indices:data/read/search","description":"search","running_time_in_nanos":850000000,"cancellable":true}]}""",
                 _ => null
             };
             if (body == null)

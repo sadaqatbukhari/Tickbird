@@ -60,6 +60,7 @@ it when it first starts). A connection string can carry it as `?fingerprint=…`
 | **Indices** | Every index. Hidden and system indices (names starting with `.`) are left out. |
 | **Aliases** | Every alias. |
 | **Data Streams** | Every data stream (empty on servers without them). |
+| **Index Templates** | Every index template (`_index_template`; empty before Elasticsearch 7.8). Double-click to see its definition. |
 | Index, alias or data stream | Double-click to open its first 100 documents. |
 
 Right-click an index for **New Query**, **Show Keyword Fields**, **Show Keyword Values** and **Show Mapping** (every field
@@ -77,9 +78,11 @@ The right-click menu also has the commands of Elasticsearch itself:
 | An index | **Show Settings**, **Show Stats** (open a query tab with `GET index/_settings` or `_stats`); **Refresh Index**, **Flush**, **Clear Cache**, **Force Merge…**; **Add Alias…**, **Make Read-Only**, **Make Writable**, **Open Index**, **Close Index**; **Delete All Documents**, **Delete Index**. |
 | An alias | **Show Indices**, **Remove Alias** (from every index it points at; the indices stay). |
 | A data stream | **Show Details**, **Roll Over**, **Delete Data Stream**. |
+| **Index Templates** group | **Create Template…** (name, index patterns, priority, and optionally shards and replicas; an existing template is not replaced). |
+| A template | **Show Template**, **Show Resulting Settings** (`_simulate`: the settings, mappings and aliases a new index would get), **Delete Template**. |
 
 Refresh, flush and clear cache run at once. The others ask first, and what deletes documents or makes an index unavailable
-(close, delete all documents, delete an index or data stream) asks you to type its name. The status bar says what happened;
+(close, delete all documents, delete an index, data stream or template) asks you to type its name. The status bar says what happened;
 the tree reads again the groups that changed. A command you are not allowed to run shows the error of Elasticsearch.
 
 ### Cluster dashboard
@@ -90,9 +93,19 @@ the tree reads again the groups that changed. A command you are not allowed to r
 | --- | --- |
 | **Cluster** | Health, nodes, shards (active, relocating, initializing, unassigned), indices, documents, storage, versions, JVM heap and disk use. |
 | **Nodes** | One row per node: role, master, CPU, heap, RAM and disk use, load, uptime and version (`_cat/nodes`). |
+| **Disk Allocation** | One row per node: shards, disk used by indices, disk used, free and total (`_cat/allocation`). |
 | **Indices** | One row per index: health, status, shards, replicas, documents, size and creation date (`_cat/indices`). |
+| **Shards** | One row per shard copy: primary (`p`) or replica (`r`), state, documents, size, node, and why an unassigned shard is unassigned (`_cat/shards`). |
+| **Shard Recovery** | Shards being copied or recovered, and recent recoveries: type, stage, time, source and target node, progress (`_cat/recovery`). |
 
 A user without the `monitor` privilege sees the health and an error in the parts it may not read.
+
+### Tasks
+
+**Show Queries** on the connection lists the tasks running in the cluster (`_tasks`): searches, reindexing, force merges,
+snapshots. Each row has the task id (`node:number`), how long it has run, its action (`indices:data/read/search`) and its
+description; the longest running come first. **Kill Query** cancels the selected task. A task that cannot be cancelled is
+marked `[cannot be cancelled]`, and trying says why.
 
 ## 3. Queries
 

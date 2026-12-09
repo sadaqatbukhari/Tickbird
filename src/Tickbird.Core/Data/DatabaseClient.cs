@@ -211,6 +211,10 @@ namespace Tickbird.Core.Data
         /// <returns>The API response.</returns>
         public abstract Task<CommandResult> KillQueryAsync(int pid);
 
+        /// <summary>Kills a running query given its <see cref="RunningQuery.Id"/>; the default reads it as a process ID.</summary>
+        public virtual Task<CommandResult> KillQueryAsync(string id) =>
+            int.TryParse(id, out var pid) ? KillQueryAsync(pid) : throw new ArgumentException($"{id} is not a query id.", nameof(id));
+
         /// <summary>
         /// Executes a query against the connection for the given database.
         /// </summary>
@@ -354,6 +358,12 @@ namespace Tickbird.Core.Data
         /// objects. Empty for databases that have none.
         /// </summary>
         public virtual IReadOnlyList<ObjectAction> GetObjectActions(string database, string measurement) => Array.Empty<ObjectAction>();
+
+        /// <summary>
+        /// False for a group of the tree whose objects hold no data to query (Elasticsearch index templates), so their menu has
+        /// no New Query, field or tag commands.
+        /// </summary>
+        public virtual bool HoldsData(string database) => true;
 
         /// <summary>
         /// Runs one of <see cref="GetObjectActions"/> with the values the user typed. Returns what happened, as a sentence the

@@ -307,6 +307,8 @@ public partial class MainWindow : Window
                     break;
                 case NodeKind.Measurement:
                     var words = node.Connection.Profile.Terms;
+                    // An object that holds no data (an Elasticsearch index template) has only its database's own commands.
+                    if (!app.Connect(node.Connection).HoldsData(node.Parent!.Name)) break;
                     Add("New Query", "NewQuery", () => Do(NewQuery));
                     Add("Show " + words.TagKeys, "TagKeys", () => OpenMeasurement<TagKeysView>("tag_keys", "TagKeys"), c.TagKeys);
                     Add("Show " + words.TagValues, "TagValues", () => OpenMeasurement<TagValuesView>("tag_values", "TagValues"), c.TagValues);
@@ -926,6 +928,12 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task OpenMeasurementQuery(TreeNodeViewModel node)
     {
+        // A database may open something else than its starter query (an Elasticsearch template shows its definition).
+        if (ObjectActionsOf(node).FirstOrDefault(a => a.OpensOnDoubleClick && a.Query != null) is { } open)
+        {
+            await RunObjectAction(node, open);
+            return;
+        }
         var connection = node.Connection;
         var view = OpenQueryTab(connection, node.DatabaseName, QueryText.SampleQuery(connection.Profile, node.Name), node.Name);
         if (!connection.Profile.OpenRunsSampleQuery) return;

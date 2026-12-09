@@ -345,7 +345,7 @@ public class ElasticsearchActionTests
 
         var stats = await Client(fake).GetStatsAsync();
 
-        Assert.Equal(new[] { "Cluster", "Nodes", "Indices" }, stats.Custom.Keys);
+        Assert.Equal(new[] { "Cluster", "Nodes", "Disk Allocation", "Indices", "Shards", "Shard Recovery" }, stats.Custom.Keys);
         var cluster = stats.Custom["Cluster"].Single();
         var rows = cluster.Values.ToDictionary(r => (string)r[0], r => Convert.ToString(r[1], System.Globalization.CultureInfo.InvariantCulture));
         Assert.Equal("yellow", rows["Health"]);
@@ -381,4 +381,132 @@ public class ElasticsearchActionTests
     [InlineData(29569843L, "28.2 MB")]
     [InlineData(1073741824L, "1 GB")]
     public void Sizes_AreShownAsPeopleReadThem(long bytes, string text) => Assert.Equal(text, ElasticsearchClient.Bytes(bytes));
+}
+
+/// <summary>Phase 2: tasks (Show Queries) with cancel, and index templates in the tree.</summary>
+public class ElasticsearchOperationsTests
+{
+    private static ElasticsearchClient Client(FakeElasticsearch fake) =>
+        new(new DatabaseConnection("es", "es", "localhost", 9200, "elastic", "pw", false) { Kind = DatabaseKind.Elasticsearch }, fake);
+
+    private const string Tasks = """
+        { "tasks": [
+          { "node": "n1", "id": 7, "type": "transport", "action": "indices:data/read/search", "description": "indices[orders], search_type[QUERY_THEN_FETCH]",
+            "running_time_in_nanos": 850000000, "cancellable": true },
+          { "node": "n2", "id": 1234, "type": "transport", "action": "indices:data/write/reindex", "description": "reindex from [a] to [b]",
+            "running_time_in_nanos": 200000000000, "cancellable": true },
+          { "node": "n1", "id": 9, "type": "direct", "action": "cluster:monitor/tasks/lists[n]", "running_time_in_nanos": 50000, "cancellable": false }
+        ] }
+        """;
+
+    [Fact]
+    public async Task Tasks_AreListed_LongestRunningFirst()
+    {
+        var fake = new FakeElasticsearch().On("GET", "/_tasks?detailed=true&group_by=none", Tasks);
+        var tasks = (await Client(fake).GetRunningQueriesAsync()).ToList();
+        Assert.Equal(new[] { "n2:1234", "n1:7", "n1:9" }, tasks.Select(t => t.Id));
+        Assert.Equal("3m20s", tasks[0].Duration);
+        Assert.Equal("indices:data/write/reindex", tasks[0].Database);
+        Assert.Equal("850ms", tasks[1].Duration);
+        Assert.StartsWith("[cannot be cancelled]", tasks[2].Query);
+        Assert.Equal("direct", tasks[2].Query[(tasks[2].Query.IndexOf(']') + 2)..]);   // no description: the type
+    }
+
+    [Theory]
+    [InlineData(50_000L, "0ms")]
+    [InlineData(850_000_000L, "850ms")]
+    [InlineData(12_500_000_000L, "12.5s")]
+    [InlineData(200_000_000_000L, "3m20s")]
+    [InlineData(7_500_000_000_000L, "2h5m")]
+    public void Durations_ReadAsTheQueryViewExpects(long nanos, string text)
+    {
+        Assert.Equal(text, ElasticsearchClient.Duration(nanos));
+        Assert.NotNull(Tickbird.Core.Query.DurationText.ToMilliseconds(text));     // so the view can sort them
+    }
+
+    [Fact]
+    public async Task CancellingATask_SaysWhetherItWorked()
+    {
+        var fake = new FakeElasticsearch()
+            .On("POST", "/_tasks/n2%3A1234/_cancel", """{"nodes":{"n2":{"tasks":{"n2:1234":{}}}}}""")
+            .On("POST", "/_tasks/n1%3A9/_cancel", """{"node_failures":[],"task_failures":[{"task_id":9,"node_id":"n1","reason":{"type":"illegal_argument_exception","reason":"task [n1:9] doesn't support cancellation"}}]}""");
+        var client = Client(fake);
+        var done = await client.KillQueryAsync("n2:1234");
+        Assert.True(done.Success, done.Body);
+        Assert.Equal("Task n2:1234 was cancelled.", done.Body);
+        var refused = await client.KillQueryAsync("n1:9");
+        Assert.False(refused.Success);
+        Assert.Contains("doesn't support cancellation", refused.Body);
+        Assert.False((await client.KillQueryAsync("12")).Success);         // not a task id: nothing is sent
+        Assert.Equal(2, fake.Requests.Count);
+    }
+
+    [Fact]
+    public async Task Templates_AreAGroupOfTheTree_WithoutDataToQuery()
+    {
+        var fake = new FakeElasticsearch().On("GET", "/_index_template",
+            """{"index_templates":[{"name":"orders"},{"name":".hidden"},{"name":"logs"}]}""");
+        var client = Client(fake);
+        Assert.Equal(new[] { "logs", "orders" }, await client.GetMeasurementNamesAsync(ElasticsearchClient.TemplatesGroup));
+        Assert.False(client.HoldsData(ElasticsearchClient.TemplatesGroup));
+        Assert.True(client.HoldsData(ElasticsearchClient.IndicesGroup));
+        Assert.Empty(await client.GetDatabaseSchemaAsync(ElasticsearchClient.TemplatesGroup));
+    }
+
+    [Fact]
+    public async Task AServerWithoutComposableTemplates_HasAnEmptyGroup()
+    {
+        var fake = new FakeElasticsearch();      // answers 404
+        Assert.Empty(await Client(fake).GetMeasurementNamesAsync(ElasticsearchClient.TemplatesGroup));
+    }
+
+    [Fact]
+    public void ATemplate_OpensItsDefinition_AndIsDeletedByName()
+    {
+        var client = Client(new FakeElasticsearch());
+        var actions = client.GetObjectActions(ElasticsearchClient.TemplatesGroup, "orders");
+        var open = Assert.Single(actions, a => a.OpensOnDoubleClick);
+        Assert.Equal("GET _index_template/orders", open.Query);
+        Assert.Contains(actions, a => a.Query == "POST _index_template/_simulate/orders");
+        var delete = actions.Single(a => a.Id == "delete-template");
+        Assert.Equal(ObjectActionConfirm.TypeName, delete.Confirm);
+        Assert.True(delete.RemovesObject);
+        Assert.DoesNotContain(client.GetObjectActions(ElasticsearchClient.IndicesGroup, "orders"), a => a.OpensOnDoubleClick);
+    }
+
+    [Fact]
+    public async Task CreatingATemplate_SendsPatternsPriorityAndSettings_WithoutReplacingOne()
+    {
+        var fake = new FakeElasticsearch()
+            .On("PUT", "/_index_template/orders?create=true", """{"acknowledged":true}""")
+            .On("DELETE", "/_index_template/orders", """{"acknowledged":true}""");
+        var client = Client(fake);
+        var input = new Dictionary<string, string> { ["name"] = "orders", ["patterns"] = "orders-*, sales-*", ["priority"] = "200", ["shards"] = "2", ["replicas"] = "" };
+
+        var created = await client.RunObjectActionAsync(ElasticsearchClient.TemplatesGroup, null!, "create-template", input);
+        Assert.True(created.Success, created.Body);
+        Assert.Equal("Index template orders was created for orders-*, sales-*.", created.Body);
+        Assert.Equal("""{"index_patterns":["orders-*","sales-*"],"priority":200,"template":{"settings":{"number_of_shards":2}}}""", fake.Requests[0].Body);
+
+        input["patterns"] = " ";
+        Assert.False((await client.RunObjectActionAsync(ElasticsearchClient.TemplatesGroup, null!, "create-template", input)).Success);
+        input["patterns"] = "x-*"; input["name"] = "Bad Name";
+        Assert.Contains("template", (await client.RunObjectActionAsync(ElasticsearchClient.TemplatesGroup, null!, "create-template", input)).Body);
+        Assert.Single(fake.Requests);
+
+        Assert.True((await client.RunObjectActionAsync(ElasticsearchClient.TemplatesGroup, "orders", "delete-template", new Dictionary<string, string>())).Success);
+    }
+
+    [Fact]
+    public async Task TheDashboard_ListsShards_WithWhyOneIsUnassigned()
+    {
+        var fake = new FakeElasticsearch()
+            .On("GET", "/_cluster/health", """{"cluster_name":"c","status":"yellow"}""")
+            .On("GET", "/_cat/shards?format=json&h=index,shard,prirep,state,docs,store,node,ip,unassigned.reason&s=index,shard,prirep",
+                """[{"index":"orders","shard":"0","prirep":"p","state":"STARTED","node":"node-1"},{"index":"orders","shard":"0","prirep":"r","state":"UNASSIGNED","unassigned.reason":"INDEX_CREATED"},{"index":".tasks","shard":"0","prirep":"p","state":"STARTED"}]""");
+        var shards = (await Client(fake).GetStatsAsync()).Custom["Shards"].Single();
+        Assert.Equal(2, shards.Values.Count);
+        var reason = shards.Columns.IndexOf("unassigned.reason");
+        Assert.Equal("INDEX_CREATED", shards.Values[1][reason]);
+    }
 }
