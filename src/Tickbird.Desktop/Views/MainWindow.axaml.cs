@@ -269,7 +269,7 @@ public partial class MainWindow : Window
             if (node == null || node.Kind == NodeKind.Loading) { e.Cancel = true; return; }
             var c = Vm.Commands;
             // A database with commands of its own (Elasticsearch) shows those instead of the shared ones it cannot run.
-            var ownActions = node.Kind is NodeKind.Database or NodeKind.Measurement ? ObjectActionsOf(node) : Array.Empty<ObjectAction>();
+            var ownActions = node.Kind is NodeKind.Connection or NodeKind.Database or NodeKind.Measurement ? ObjectActionsOf(node) : Array.Empty<ObjectAction>();
             void Add(string header, string icon, Func<Task> action, bool enabled = true)
             {
                 if (!enabled && ownActions.Count > 0) return;
@@ -319,7 +319,7 @@ public partial class MainWindow : Window
                     break;
             }
             // The database's own commands (Elasticsearch: create, refresh, close or delete an index; add or remove an alias).
-            if (node.Kind is NodeKind.Database or NodeKind.Measurement)
+            if (node.Kind is NodeKind.Connection or NodeKind.Database or NodeKind.Measurement)
             {
                 var actions = ownActions;
                 if (actions.Count > 0) menu.Items.Add(new Separator());
@@ -780,7 +780,12 @@ public partial class MainWindow : Window
         try
         {
             var client = app.Connect(node.Connection);
-            return node.Kind == NodeKind.Database ? client.GetObjectActions(node.Name, null!) : client.GetObjectActions(node.Parent!.Name, node.Name);
+            return node.Kind switch
+            {
+                NodeKind.Connection => client.GetObjectActions(ObjectAction.ConnectionNode, null!),
+                NodeKind.Database => client.GetObjectActions(node.Name, null!),
+                _ => client.GetObjectActions(node.Parent!.Name, node.Name)
+            };
         }
         catch (Exception) { return Array.Empty<ObjectAction>(); }
     }
@@ -791,11 +796,11 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task RunObjectAction(TreeNodeViewModel node, ObjectAction action)
     {
-        var database = node.Kind == NodeKind.Database ? node.Name : node.Parent!.Name;
+        var database = node.Kind switch { NodeKind.Connection => ObjectAction.ConnectionNode, NodeKind.Database => node.Name, _ => node.Parent!.Name };
         var measurement = node.Kind == NodeKind.Measurement ? node.Name : null;
         if (action.Query != null)
         {
-            var view = OpenQueryTab(node.Connection, database, action.Query, measurement);
+            var view = OpenQueryTab(node.Connection, database.Length == 0 ? null : database, action.Query, measurement);
             await Task.Yield();          // the view must be attached before it can show dialogs on failure
             await view.ExecuteAsync();
             return;
@@ -807,13 +812,16 @@ public partial class MainWindow : Window
             if (typed == null) return;
             input = typed;
         }
-        var subject = measurement ?? database;
+        var subject = measurement ?? (database.Length == 0 ? node.Connection.Name : database);
+        var question = action.ConfirmText(input) ?? $"{action.Title.TrimEnd('…')} {subject}?";
+        // A command may ask to type a value it was given (the snapshot to delete) instead of the name of the node.
+        var nameToType = action.ConfirmNameInput != null && input.TryGetValue(action.ConfirmNameInput, out var typedName) ? typedName : subject;
         switch (action.Confirm)
         {
-            case ObjectActionConfirm.Confirm when !await Dialogs.ConfirmAsync(this, action.Title.TrimEnd('…'), action.ConfirmMessage ?? $"{action.Title.TrimEnd('…')} {subject}?"):
+            case ObjectActionConfirm.Confirm when !await Dialogs.ConfirmAsync(this, action.Title.TrimEnd('…'), question):
                 return;
             case ObjectActionConfirm.TypeName when !await Dialogs.ConfirmByNameAsync(this, action.Title.TrimEnd('…'),
-                    $"{action.ConfirmMessage ?? action.Title.TrimEnd('…') + " " + subject + "?"} (on {node.Connection.Name})", subject, action.ConfirmButton):
+                    $"{question} (on {node.Connection.Name})", nameToType, action.ConfirmButton):
                 return;
         }
         var result = await app.Connect(node.Connection).RunObjectActionAsync(database, measurement!, action.Id, input);
@@ -822,7 +830,7 @@ public partial class MainWindow : Window
             await Dialogs.ShowErrorAsync(this, result.Body, action.Title.TrimEnd('…') + " failed");
             return;
         }
-        var connectionNode = node.Kind == NodeKind.Database ? node.Parent! : node.Parent!.Parent!;
+        var connectionNode = node.Kind switch { NodeKind.Connection => node, NodeKind.Database => node.Parent!, _ => node.Parent!.Parent! };
         if (action.RemovesObject && node.Kind == NodeKind.Measurement && node.Parent is { } parent)
         {
             parent.Children.Remove(node);

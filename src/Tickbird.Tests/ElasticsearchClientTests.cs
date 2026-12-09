@@ -468,7 +468,7 @@ public class ElasticsearchClientTests
     public async Task TheTree_HasIndicesAliasesAndDataStreams_AfterSigningIn()
     {
         var fake = new FakeElasticsearch().On("GET", "/", ElasticsearchSettingsTests.Info);
-        Assert.Equal(new[] { "Indices", "Aliases", "Data Streams", "Index Templates" }, await Client(fake).GetDatabaseNamesAsync());
+        Assert.Equal(new[] { "Indices", "Aliases", "Data Streams", "Index Templates", "Snapshot Repositories", "Users", "Roles" }, await Client(fake).GetDatabaseNamesAsync());
         Assert.Equal("/", fake.Requests.Single().PathAndQuery);         // a wrong password fails here, so Test connection reports it
     }
 

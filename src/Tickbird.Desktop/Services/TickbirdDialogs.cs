@@ -34,14 +34,32 @@ public static class TickbirdDialogs
     public static async Task<Dictionary<string, string>?> ObjectActionInputAsync(Window owner, ObjectAction action, string subject)
     {
         var title = action.Title.TrimEnd('…', '.', ' ');
-        var boxes = action.Inputs.Select(i => (Input: i, Box: Ui.Text(i.Default))).ToList();
-        foreach (var (input, box) in boxes) box.Name = "ActionInput_" + input.Name;
-        var rows = new List<(string, Control)> { ("For:", new TextBlock { Text = subject }) };
-        rows.AddRange(boxes.Select(b => (b.Input.Label + ":", (Control)b.Box)));
+        // A text box, a password box, or a drop-down list when the value is one of a few choices.
+        var fields = action.Inputs.Select(input =>
+        {
+            Control control;
+            Func<string> read;
+            if (input.Choices is { Count: > 0 } choices)
+            {
+                var combo = new ComboBox { ItemsSource = choices, SelectedItem = choices.Contains(input.Default ?? "") ? input.Default : choices[0], MinWidth = 260 };
+                control = combo;
+                read = () => combo.SelectedItem as string ?? "";
+            }
+            else
+            {
+                var box = Ui.Text(input.Default, password: input.IsPassword);
+                control = box;
+                read = () => input.IsPassword ? box.Text ?? "" : box.Text?.Trim() ?? "";
+            }
+            control.Name = "ActionInput_" + input.Name;
+            return (Input: input, Control: control, Read: read);
+        }).ToList();
+        var rows = new List<(string, Control)> { ("For:", new TextBlock { Text = subject.Length == 0 ? "the cluster" : subject }) };
+        rows.AddRange(fields.Select(f => (f.Input.Label + ":", f.Control)));
         var dialog = new FormDialog(title, title.Split(' ')[0], rows.ToArray());
-        dialog.Validate = () => boxes.FirstOrDefault(b => b.Input.Required && string.IsNullOrWhiteSpace(b.Box.Text)) is { Box: not null } missing
+        dialog.Validate = () => fields.FirstOrDefault(f => f.Input.Required && string.IsNullOrWhiteSpace(f.Read())) is { Control: not null } missing
             ? $"Enter a value for {missing.Input.Label}." : null;
-        return await dialog.ShowAsync(owner) ? boxes.ToDictionary(b => b.Input.Name, b => b.Box.Text?.Trim() ?? "") : null;
+        return await dialog.ShowAsync(owner) ? fields.ToDictionary(f => f.Input.Name, f => f.Read()) : null;
     }
 
     public static async Task<RetentionPolicyInput?> RetentionPolicyAsync(Window owner, RetentionPolicy? existing, DatabaseProfile? profile = null)

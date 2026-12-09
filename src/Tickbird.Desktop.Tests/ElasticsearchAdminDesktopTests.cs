@@ -218,6 +218,108 @@ public sealed class ElasticsearchAdminDesktopTests : IDisposable
         finally { window.Close(); }
     }
 
+    // ------------------------------------------------------------------ Phase 3: cluster tools, snapshots, users
+
+    private static T Find<T>(Window window, string name) where T : Control =>
+        window.GetLogicalDescendants().OfType<T>().Single(c => c.Name == name);
+
+    private static void Press(Window window, string content)
+    {
+        window.GetLogicalDescendants().OfType<Button>().Single(b => b.Content as string == content).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Pump();
+    }
+
+    private static void Click(List<MenuItem> items, string header)
+    {
+        items.Single(i => Header(i) == header).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Pump();
+    }
+
+    [AvaloniaFact]
+    public void TheConnection_HasTheClusterTools_AndNotTheCommandsItCannotRun()
+    {
+        var (window, vm, _, indices, _) = Create();
+        try
+        {
+            var headers = OpenMenu(window, vm, indices.Parent!).Select(Header).ToList();
+            foreach (var command in new[] { "Show Statistics", "Show Queries", "Show Cluster Settings", "Explain Unassigned Shards", "Shard Allocation…", "Disk Watermarks…" })
+                Assert.Contains(command, headers);
+            Assert.DoesNotContain("Show Users", headers);              // Users is a group of the tree instead
+            Assert.DoesNotContain("Show Retention Policies", headers);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaFact]
+    public void AChoice_IsADropDown_AndTheQuestionSaysWhatWasChosen()
+    {
+        var (window, vm, server, indices, _) = Create();
+        try
+        {
+            Click(OpenMenu(window, vm, indices.Parent!), "Shard Allocation…");
+            var form = Assert.IsType<FormDialog>(Assert.Single(window.OwnedWindows));
+            var choice = Find<ComboBox>(form, "ActionInput_value");
+            Assert.Equal(new[] { "all", "primaries", "new_primaries", "none", "(default)" }, choice.ItemsSource!.Cast<string>());
+            choice.SelectedItem = "none";
+            Press(form, "Shard");
+            var question = Assert.Single(window.OwnedWindows);
+            Assert.Contains("Set shard allocation to none?", string.Join(" ", question.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text)));
+            question.Close(false);
+            Pump();
+            Assert.Empty(server.Requests);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaFact]
+    public void CreateUser_HidesThePassword()
+    {
+        var (window, vm, _, indices, _) = Create();
+        try
+        {
+            var root = indices.Parent!;
+            var users = new TreeNodeViewModel(ElasticsearchClient.UsersGroup, NodeKind.Database, root);
+            users.Children.Add(new TreeNodeViewModel("ada", NodeKind.Measurement, users));
+            root.Children.Add(users);
+            Click(OpenMenu(window, vm, users), "Create User…");
+            var form = Assert.IsType<FormDialog>(Assert.Single(window.OwnedWindows));
+            Assert.NotEqual(' ', Find<TextBox>(form, "ActionInput_password").PasswordChar);
+            Assert.Equal(' ', Find<TextBox>(form, "ActionInput_username").PasswordChar);
+            form.Close(false);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaFact]
+    public void DeleteSnapshot_AsksToTypeTheSnapshotName()
+    {
+        var (window, vm, server, indices, _) = Create();
+        try
+        {
+            var root = indices.Parent!;
+            var repositories = new TreeNodeViewModel(ElasticsearchClient.RepositoriesGroup, NodeKind.Database, root);
+            var backups = new TreeNodeViewModel("backups", NodeKind.Measurement, repositories);
+            repositories.Children.Add(backups);
+            root.Children.Add(repositories);
+
+            Click(OpenMenu(window, vm, backups), "Delete Snapshot…");
+            var form = Assert.IsType<FormDialog>(Assert.Single(window.OwnedWindows));
+            Find<TextBox>(form, "ActionInput_snapshot").Text = "nightly-1";
+            Press(form, "Delete");
+            var confirm = Assert.IsType<ConfirmByNameWindow>(Assert.Single(window.OwnedWindows));
+            confirm.Input.Text = "backups";                         // the repository is not what is deleted
+            Assert.False(confirm.ConfirmButton.IsEnabled);
+            confirm.Input.Text = "nightly-1";
+            Assert.True(confirm.ConfirmButton.IsEnabled);
+            confirm.ConfirmButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Pump();
+            Assert.Equal(("DELETE", "/_snapshot/backups/nightly-1"), server.Requests.Single());
+            Assert.Equal("Snapshot nightly-1 was deleted.", vm.Status);
+            Assert.Contains(backups, repositories.Children);       // the repository stays
+        }
+        finally { window.Close(); }
+    }
+
     // ------------------------------------------------------------------ tasks
 
     [AvaloniaFact]

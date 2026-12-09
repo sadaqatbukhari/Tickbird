@@ -61,6 +61,9 @@ it when it first starts). A connection string can carry it as `?fingerprint=…`
 | **Aliases** | Every alias. |
 | **Data Streams** | Every data stream (empty on servers without them). |
 | **Index Templates** | Every index template (`_index_template`; empty before Elasticsearch 7.8). Double-click to see its definition. |
+| **Snapshot Repositories** | Every snapshot repository. Double-click to list its snapshots. |
+| **Users** | The users of the native realm. Double-click to see one. Empty when security is off. |
+| **Roles** | The security roles. Double-click to see one. Empty when security is off. |
 | Index, alias or data stream | Double-click to open its first 100 documents. |
 
 Right-click an index for **New Query**, **Show Keyword Fields**, **Show Keyword Values** and **Show Mapping** (every field
@@ -80,9 +83,17 @@ The right-click menu also has the commands of Elasticsearch itself:
 | A data stream | **Show Details**, **Roll Over**, **Delete Data Stream**. |
 | **Index Templates** group | **Create Template…** (name, index patterns, priority, and optionally shards and replicas; an existing template is not replaced). |
 | A template | **Show Template**, **Show Resulting Settings** (`_simulate`: the settings, mappings and aliases a new index would get), **Delete Template**. |
+| **Snapshot Repositories** group | **Register Repository…** (name, type, and settings as JSON, such as `{ "location": "backups" }`; an `fs` location must be listed in `path.repo` of every node). |
+| A repository | **Show Snapshots**, **Show Repository**, **Verify Repository**; **Create Snapshot…** (name and indices; the cluster state is not included), **Restore Snapshot…** (snapshot, indices, and a prefix for the restored names, `restored-` at first); **Delete Snapshot…**, **Remove Repository** (the snapshots stay in the storage). |
+| **Users** group | **Create User…** (user name, password of at least 6 characters, roles, full name; an existing user is not changed). |
+| A user | **Show User**, **Change Password…**, **Set Roles…** (exactly the roles listed; the rest of the user is kept), **Disable User**, **Enable User**, **Delete User**. |
+| **Roles** group | **Create Role…** (name, cluster privileges, index patterns and index privileges; an existing role is not changed). |
+| A role | **Show Role**, **Delete Role**. |
 
 Refresh, flush and clear cache run at once. The others ask first, and what deletes documents or makes an index unavailable
-(close, delete all documents, delete an index, data stream or template) asks you to type its name. The status bar says what happened;
+(close, delete all documents, delete an index, data stream, template, repository, user or role) asks you to type its name;
+deleting a snapshot asks you to type the name of the snapshot. Elasticsearch refuses to delete built-in users and roles
+(`elastic`, `superuser`), and says so. The status bar says what happened;
 the tree reads again the groups that changed. A command you are not allowed to run shows the error of Elasticsearch.
 
 ### Cluster dashboard
@@ -99,6 +110,26 @@ the tree reads again the groups that changed. A command you are not allowed to r
 | **Shard Recovery** | Shards being copied or recovered, and recent recoveries: type, stage, time, source and target node, progress (`_cat/recovery`). |
 
 A user without the `monitor` privilege sees the health and an error in the parts it may not read.
+
+### Cluster tools
+
+The connection's right-click menu has the cluster-wide commands (the Tools page of Elasticvue):
+
+| Command | Does |
+| --- | --- |
+| **Show Cluster Settings** | Opens `GET _cluster/settings` (the settings changed from their defaults). |
+| **Explain Unassigned Shards** | Opens `GET _cluster/allocation/explain`: why a shard is not allocated (an error when every shard is). |
+| **Retry Failed Shards** | Tries again to allocate shards that failed too often, once the cause (a full disk) is fixed. |
+| **Shard Allocation…** | `all`, `primaries`, `new_primaries` or `none` (before a rolling restart). |
+| **Shard Rebalancing…** | `all`, `primaries`, `replicas` or `none`. |
+| **Disk Watermarks…** | Low, high and flood stage (`85%`, `90%`, `95%` at first, or sizes such as `50gb` free). |
+| **Recovery Bandwidth…** | How fast a node may copy shards (`40mb` per second at first). |
+| **Cluster Read-Only…** | `off`, `read-only` or `read-only-allow-delete`. |
+| **Require Names to Delete…** | When `true`, deleting or closing indices with `*` or `_all` is refused. |
+| **Automatic Index Creation…** | `true`, `false`, or patterns such as `+logs-*,-*`. |
+
+Each asks first, and is saved as a persistent setting (it survives a restart). `(default)` removes the setting so the
+default applies again. A transient setting of the same name, if one was set elsewhere, still wins until it is removed.
 
 ### Tasks
 

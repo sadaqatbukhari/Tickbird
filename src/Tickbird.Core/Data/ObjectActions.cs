@@ -16,11 +16,18 @@ public enum ObjectActionConfirm
 /// <param name="Label">The label of the box.</param>
 /// <param name="Default">The text the box starts with.</param>
 /// <param name="Required">True when the box may not be left empty.</param>
-public sealed record ObjectActionInput(string Name, string Label, string? Default = null, bool Required = true);
+public sealed record ObjectActionInput(string Name, string Label, string? Default = null, bool Required = true)
+{
+    /// <summary>The values to choose from (a drop-down list instead of a text box); null for free text.</summary>
+    public IReadOnlyList<string>? Choices { get; init; }
+
+    /// <summary>True for a password: the box hides what is typed.</summary>
+    public bool IsPassword { get; init; }
+}
 
 /// <summary>
 /// A command a database offers on a node of the tree, beyond the shared ones (Elasticsearch: refresh, close or delete an
-/// index). The client describes it and runs it (<see cref="DatabaseClient.RunObjectActionAsync"/>); the app shows it in the
+/// index). The node is the connection (database empty, see <see cref="ConnectionNode"/>), a group, or an object of a group. The client describes it and runs it (<see cref="DatabaseClient.RunObjectActionAsync"/>); the app shows it in the
 /// node's menu, asks for its inputs and confirmation, and reloads the groups it changes.
 /// </summary>
 /// <param name="Id">What the client is asked to run.</param>
@@ -28,10 +35,19 @@ public sealed record ObjectActionInput(string Name, string Label, string? Defaul
 /// <param name="Icon">The menu icon (an icon name of the toolbar).</param>
 public sealed record ObjectAction(string Id, string Title, string Icon)
 {
+    /// <summary>The database name that stands for the connection itself (its commands are cluster-wide).</summary>
+    public const string ConnectionNode = "";
+
     public ObjectActionConfirm Confirm { get; init; }
 
-    /// <summary>The question asked before the action runs.</summary>
+    /// <summary>The question asked before the action runs. <c>{input}</c> is replaced by the value typed for that input.</summary>
     public string? ConfirmMessage { get; init; }
+
+    /// <summary>
+    /// For <see cref="ObjectActionConfirm.TypeName"/>: the input whose value must be typed again (the snapshot to delete),
+    /// instead of the name of the node.
+    /// </summary>
+    public string? ConfirmNameInput { get; init; }
 
     /// <summary>The text of the button that runs the action in the confirmation.</summary>
     public string ConfirmButton { get; init; } = "OK";
@@ -53,4 +69,13 @@ public sealed record ObjectAction(string Id, string Title, string Icon)
 
     /// <summary>True for the action a double-click on the object runs (it has a <see cref="Query"/>), instead of the starter query.</summary>
     public bool OpensOnDoubleClick { get; init; }
+
+    /// <summary>The confirmation question with the typed values put in place of <c>{input}</c>.</summary>
+    public string? ConfirmText(IReadOnlyDictionary<string, string> input)
+    {
+        if (ConfirmMessage == null) return null;
+        var text = ConfirmMessage;
+        foreach (var (name, value) in input) text = text.Replace("{" + name + "}", value.Length == 0 ? "(none)" : value, StringComparison.Ordinal);
+        return text;
+    }
 }

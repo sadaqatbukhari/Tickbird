@@ -40,6 +40,15 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     /// <summary>The tree group listing the index templates (composable templates, <c>_index_template</c>).</summary>
     public const string TemplatesGroup = "Index Templates";
 
+    /// <summary>The tree group listing the snapshot repositories; the snapshots are commands of a repository.</summary>
+    public const string RepositoriesGroup = "Snapshot Repositories";
+
+    /// <summary>The tree group listing the users of the native realm (empty when security is off).</summary>
+    public const string UsersGroup = "Users";
+
+    /// <summary>The tree group listing the security roles (empty when security is off).</summary>
+    public const string RolesGroup = "Roles";
+
     /// <summary>The default HTTP port of Elasticsearch.</summary>
     public const ushort HttpPort = 9200;
 
@@ -250,7 +259,7 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     public override async Task<IEnumerable<string>> GetDatabaseNamesAsync()
     {
         await GetJsonAsync("").ConfigureAwait(false);
-        return new[] { IndicesGroup, AliasesGroup, DataStreamsGroup, TemplatesGroup };
+        return new[] { IndicesGroup, AliasesGroup, DataStreamsGroup, TemplatesGroup, RepositoriesGroup, UsersGroup, RolesGroup };
     }
 
     public override async Task<IEnumerable<string>> GetMeasurementNamesAsync(string database)
@@ -263,6 +272,12 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
                 return (await GetDataStreamsAsync().ConfigureAwait(false)).Keys.OrderBy(n => n, StringComparer.Ordinal).ToList();
             case TemplatesGroup:
                 return await GetTemplateNamesAsync().ConfigureAwait(false);
+            case RepositoriesGroup:
+                return await GetKeysAsync("_snapshot", security: false).ConfigureAwait(false);
+            case UsersGroup:
+                return await GetKeysAsync("_security/user", security: true).ConfigureAwait(false);
+            case RolesGroup:
+                return await GetKeysAsync("_security/role", security: true).ConfigureAwait(false);
             default:
                 var json = await GetJsonAsync("_cat/indices?format=json&h=index&s=index").ConfigureAwait(false);
                 return (json as JArray ?? new JArray()).Select(i => (string?)i["index"])
@@ -320,8 +335,26 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
             .Where(n => !string.IsNullOrEmpty(n) && !IsHidden(n)).Select(n => n!).OrderBy(n => n, StringComparer.Ordinal).ToList();
     }
 
-    /// <summary>Templates describe indices to come; they hold no documents, mapping or fields to query.</summary>
-    public override bool HoldsData(string database) => database != TemplatesGroup;
+    /// <summary>
+    /// The names of an API that answers an object by name (<c>_snapshot</c>, <c>_security/user</c>), without hidden ones.
+    /// Empty when the server does not have it, or (<paramref name="security"/>) when security is off; a user who may not
+    /// read it gets the error.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> GetKeysAsync(string path, bool security)
+    {
+        JToken json;
+        try { json = await GetJsonAsync(path).ConfigureAwait(false); }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.BadRequest or HttpStatusCode.MethodNotAllowed
+                                              || (security && ex.StatusCode == HttpStatusCode.InternalServerError))
+        {
+            return Array.Empty<string>();
+        }
+        return (json as JObject ?? new JObject()).Properties().Select(p => p.Name).Where(n => !IsHidden(n))
+            .OrderBy(n => n, StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>Templates, repositories, users and roles describe the cluster; they hold no documents or fields to query.</summary>
+    public override bool HoldsData(string database) => database is not (TemplatesGroup or RepositoriesGroup or UsersGroup or RolesGroup);
 
     // ------------------------------------------------------------------ fields
 
@@ -361,7 +394,7 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
     /// </summary>
     public override async Task<IReadOnlyList<MeasurementSchema>> GetDatabaseSchemaAsync(string database)
     {
-        if (database == TemplatesGroup) return Array.Empty<MeasurementSchema>();
+        if (!HoldsData(database)) return Array.Empty<MeasurementSchema>();
         var mapping = await GetJsonAsync("_mapping?expand_wildcards=all").ConfigureAwait(false) as JObject ?? new JObject();
         Dictionary<string, List<string>> members = database switch
         {
@@ -569,13 +602,23 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
             Open = "open", Close = "close", ReadOnly = "read-only", Writable = "writable",
             DeleteDocuments = "delete-documents", DeleteIndex = "delete-index",
             Rollover = "rollover", DeleteDataStream = "delete-data-stream",
-            CreateTemplate = "create-template", DeleteTemplate = "delete-template";
+            CreateTemplate = "create-template", DeleteTemplate = "delete-template",
+            RegisterRepository = "register-repository", VerifyRepository = "verify-repository", RemoveRepository = "remove-repository",
+            CreateSnapshot = "create-snapshot", RestoreSnapshot = "restore-snapshot", DeleteSnapshot = "delete-snapshot",
+            CreateUser = "create-user", ChangePassword = "change-password", SetRoles = "set-roles", EnableUser = "enable-user",
+            DisableUser = "disable-user", DeleteUser = "delete-user", CreateRole = "create-role", DeleteRole = "delete-role",
+            RetryAllocation = "retry-allocation", ShardAllocation = "shard-allocation", Rebalancing = "rebalancing",
+            Watermarks = "watermarks", RecoveryBandwidth = "recovery-bandwidth", ClusterReadOnly = "cluster-read-only",
+            RequireNames = "require-names", AutoCreateIndex = "auto-create-index";
+
+        /// <summary>The choice that removes a cluster setting, so its default applies again.</summary>
+        public const string Default = "(default)";
     }
 
     public override IReadOnlyList<ObjectAction> GetObjectActions(string database, string measurement)
     {
         if (string.IsNullOrEmpty(measurement))
-            return database switch
+            return (database ?? ObjectAction.ConnectionNode) switch
             {
                 IndicesGroup => new[]
                 {
@@ -591,6 +634,47 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
                     {
                         Inputs = new[] { new ObjectActionInput("alias", "Alias"), new ObjectActionInput("index", "Index or pattern") },
                         Reloads = new[] { AliasesGroup }
+                    }
+                },
+                ObjectAction.ConnectionNode => ClusterActions(),
+                RepositoriesGroup => new[]
+                {
+                    new ObjectAction(Actions.RegisterRepository, "Register Repository…", "CreateDatabase")
+                    {
+                        Inputs = new[]
+                        {
+                            new ObjectActionInput("name", "Name"),
+                            new ObjectActionInput("type", "Type", "fs") { Choices = new[] { "fs", "url", "s3", "gcs", "azure", "hdfs", "source" } },
+                            new ObjectActionInput("settings", "Settings (JSON)", "{ \"location\": \"backups\" }")
+                        },
+                        Reloads = new[] { RepositoriesGroup }
+                    }
+                },
+                UsersGroup => new[]
+                {
+                    new ObjectAction(Actions.CreateUser, "Create User…", "Users")
+                    {
+                        Inputs = new[]
+                        {
+                            new ObjectActionInput("username", "User name"), new ObjectActionInput("password", "Password") { IsPassword = true },
+                            new ObjectActionInput("roles", "Roles (comma separated)", "", Required: false),
+                            new ObjectActionInput("full_name", "Full name", "", Required: false)
+                        },
+                        Reloads = new[] { UsersGroup }
+                    }
+                },
+                RolesGroup => new[]
+                {
+                    new ObjectAction(Actions.CreateRole, "Create Role…", "Users")
+                    {
+                        Inputs = new[]
+                        {
+                            new ObjectActionInput("name", "Name"),
+                            new ObjectActionInput("cluster", "Cluster privileges (comma separated)", "monitor", Required: false),
+                            new ObjectActionInput("indices", "Index patterns (comma separated)"),
+                            new ObjectActionInput("privileges", "Index privileges (comma separated)", "read")
+                        },
+                        Reloads = new[] { RolesGroup }
                     }
                 },
                 TemplatesGroup => new[]
@@ -621,6 +705,87 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
                         StartsGroup = true, Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Remove",
                         ConfirmMessage = $"Remove the alias \"{measurement}\" from every index it points at? The indices and their documents stay.",
                         Reloads = new[] { AliasesGroup }, RemovesObject = true
+                    }
+                };
+            case RepositoriesGroup:
+                return new[]
+                {
+                    new ObjectAction("show-snapshots", "Show Snapshots", "Series") { Query = $"GET _cat/snapshots/{path}?format=json", OpensOnDoubleClick = true },
+                    new ObjectAction("show-repository", "Show Repository", "Stats") { Query = $"GET _snapshot/{path}" },
+                    new ObjectAction(Actions.VerifyRepository, "Verify Repository", "Refresh"),
+                    new ObjectAction(Actions.CreateSnapshot, "Create Snapshot…", "CreateDatabase")
+                    {
+                        StartsGroup = true,
+                        Inputs = new[]
+                        {
+                            new ObjectActionInput("snapshot", "Snapshot name", "snapshot-" + DateTime.UtcNow.ToString("yyyy.MM.dd-HHmm", CultureInfo.InvariantCulture)),
+                            new ObjectActionInput("indices", "Indices (comma separated, * for all)", "*")
+                        }
+                    },
+                    new ObjectAction(Actions.RestoreSnapshot, "Restore Snapshot…", "BackFill")
+                    {
+                        Inputs = new[]
+                        {
+                            new ObjectActionInput("snapshot", "Snapshot name"), new ObjectActionInput("indices", "Indices (comma separated, * for all)", "*"),
+                            new ObjectActionInput("prefix", "Restore as (prefix)", "restored-", Required: false)
+                        },
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Restore",
+                        ConfirmMessage = "Restore the indices {indices} of snapshot \"{snapshot}\", named with the prefix {prefix}? "
+                                         + "With no prefix they keep their names, and an open index of the same name makes the restore fail.",
+                        Reloads = new[] { IndicesGroup }
+                    },
+                    new ObjectAction(Actions.DeleteSnapshot, "Delete Snapshot…", "DropSeries")
+                    {
+                        StartsGroup = true, Inputs = new[] { new ObjectActionInput("snapshot", "Snapshot name") },
+                        Confirm = ObjectActionConfirm.TypeName, ConfirmNameInput = "snapshot", ConfirmButton = "Delete",
+                        ConfirmMessage = $"Delete the snapshot \"{{snapshot}}\" from {measurement}? It cannot be restored afterwards."
+                    },
+                    new ObjectAction(Actions.RemoveRepository, "Remove Repository", "DropMeasurement")
+                    {
+                        Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Remove",
+                        ConfirmMessage = $"Remove the repository \"{measurement}\" from the cluster? Its snapshots stay in the storage; register it again to use them.",
+                        Reloads = new[] { RepositoriesGroup }, RemovesObject = true
+                    }
+                };
+            case UsersGroup:
+                return new[]
+                {
+                    new ObjectAction("show-user", "Show User", "Series") { Query = $"GET _security/user/{path}", OpensOnDoubleClick = true },
+                    new ObjectAction(Actions.ChangePassword, "Change Password…", "Users")
+                    {
+                        StartsGroup = true, Inputs = new[] { new ObjectActionInput("password", "New password") { IsPassword = true } }
+                    },
+                    new ObjectAction(Actions.SetRoles, "Set Roles…", "Users")
+                    {
+                        Inputs = new[] { new ObjectActionInput("roles", "Roles (comma separated)", "", Required: false) },
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Set Roles",
+                        ConfirmMessage = $"Give {measurement} exactly these roles: {{roles}}? Roles not listed are taken away."
+                    },
+                    new ObjectAction(Actions.DisableUser, "Disable User", "Disconnect")
+                    {
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Disable",
+                        ConfirmMessage = $"Disable {measurement}? The user can no longer sign in until enabled again."
+                    },
+                    new ObjectAction(Actions.EnableUser, "Enable User", "Connect")
+                    {
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Enable", ConfirmMessage = $"Enable {measurement} so the user can sign in again?"
+                    },
+                    new ObjectAction(Actions.DeleteUser, "Delete User", "DropMeasurement")
+                    {
+                        StartsGroup = true, Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Delete",
+                        ConfirmMessage = $"Delete the user \"{measurement}\"? Who signs in with it can no longer do so.",
+                        Reloads = new[] { UsersGroup }, RemovesObject = true
+                    }
+                };
+            case RolesGroup:
+                return new[]
+                {
+                    new ObjectAction("show-role", "Show Role", "Series") { Query = $"GET _security/role/{path}", OpensOnDoubleClick = true },
+                    new ObjectAction(Actions.DeleteRole, "Delete Role", "DropMeasurement")
+                    {
+                        StartsGroup = true, Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Delete",
+                        ConfirmMessage = $"Delete the role \"{measurement}\"? Users who have it lose what it allows.",
+                        Reloads = new[] { RolesGroup }, RemovesObject = true
                     }
                 };
             case TemplatesGroup:
@@ -771,6 +936,92 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
             case Actions.Rollover:
                 return await CommandAsync(HttpMethod.Post, path + "/_rollover", null,
                     answer => $"{name} now writes to {(string?)answer["new_index"]}.", cancellationToken).ConfigureAwait(false);
+            case Actions.RegisterRepository:
+            {
+                var repository = Input("name");
+                if (ElasticsearchDocuments.WhyNotIndexName(repository) is { } why) return Failed(Renamed(why, "repository"));
+                JObject settings;
+                try { settings = JObject.Parse(Input("settings").Length == 0 ? "{}" : Input("settings")); }
+                catch (JsonException) { return Failed("The settings must be a JSON object, for example { \"location\": \"backups\" }."); }
+                var body = new JObject { ["type"] = Input("type"), ["settings"] = settings };
+                return await CommandAsync(HttpMethod.Put, "_snapshot/" + EscapePath(repository), body.ToString(Formatting.None),
+                    _ => $"Repository {repository} was registered.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.VerifyRepository:
+                return await CommandAsync(HttpMethod.Post, $"_snapshot/{path}/_verify", null,
+                    answer => $"Repository {name} works on {(answer["nodes"] as JObject)?.Count ?? 0} node(s).", cancellationToken).ConfigureAwait(false);
+            case Actions.RemoveRepository:
+                return await CommandAsync(HttpMethod.Delete, "_snapshot/" + path, null, _ => $"Repository {name} was removed.", cancellationToken).ConfigureAwait(false);
+            case Actions.CreateSnapshot:
+            {
+                var snapshot = Input("snapshot");
+                if (ElasticsearchDocuments.WhyNotIndexName(snapshot) is { } why) return Failed(Renamed(why, "snapshot"));
+                var body = new JObject { ["indices"] = Input("indices").Length == 0 ? "*" : Input("indices"), ["include_global_state"] = false };
+                return await CommandAsync(HttpMethod.Put, $"_snapshot/{path}/{EscapePath(snapshot)}", body.ToString(Formatting.None),
+                    _ => $"Snapshot {snapshot} was started; Show Snapshots shows when it is done.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.RestoreSnapshot:
+            {
+                var snapshot = Input("snapshot");
+                if (snapshot.Length == 0) return Failed("Enter the name of the snapshot to restore.");
+                var body = RestoreBody(Input("indices"), Input("prefix"));
+                return await CommandAsync(HttpMethod.Post, $"_snapshot/{path}/{EscapePath(snapshot)}/_restore", body.ToString(Formatting.None),
+                    _ => $"Restoring snapshot {snapshot} was started; Show Statistics > Shard Recovery shows its progress.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.DeleteSnapshot:
+            {
+                var snapshot = Input("snapshot");
+                if (snapshot.Length == 0) return Failed("Enter the name of the snapshot to delete.");
+                return await CommandAsync(HttpMethod.Delete, $"_snapshot/{path}/{EscapePath(snapshot)}", null,
+                    _ => $"Snapshot {snapshot} was deleted.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.CreateUser:
+                return await CreateUserAsync(Input("username"), Secret(input, "password"), Input("roles"), Input("full_name"), cancellationToken).ConfigureAwait(false);
+            case Actions.ChangePassword:
+            {
+                var newPassword = Secret(input, "password");
+                if (WhyNotPassword(newPassword) is { } why) return Failed(why);
+                return await CommandAsync(HttpMethod.Post, $"_security/user/{path}/_password", new JObject { ["password"] = newPassword }.ToString(Formatting.None),
+                    _ => $"The password of {name} was changed.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.SetRoles:
+                return await SetRolesAsync(name, List(Input("roles")), cancellationToken).ConfigureAwait(false);
+            case Actions.EnableUser:
+                return await CommandAsync(HttpMethod.Put, $"_security/user/{path}/_enable", null, _ => $"User {name} is enabled.", cancellationToken).ConfigureAwait(false);
+            case Actions.DisableUser:
+                return await CommandAsync(HttpMethod.Put, $"_security/user/{path}/_disable", null, _ => $"User {name} is disabled.", cancellationToken).ConfigureAwait(false);
+            case Actions.DeleteUser:
+                return await CommandAsync(HttpMethod.Delete, "_security/user/" + path, null, _ => $"User {name} was deleted.", cancellationToken).ConfigureAwait(false);
+            case Actions.CreateRole:
+                return await CreateRoleAsync(Input("name"), List(Input("cluster")), List(Input("indices")), List(Input("privileges")), cancellationToken).ConfigureAwait(false);
+            case Actions.DeleteRole:
+                return await CommandAsync(HttpMethod.Delete, "_security/role/" + path, null, _ => $"Role {name} was deleted.", cancellationToken).ConfigureAwait(false);
+            case Actions.RetryAllocation:
+                return await CommandAsync(HttpMethod.Post, "_cluster/reroute?retry_failed=true", null,
+                    _ => "Shards that failed to be allocated are being tried again.", cancellationToken).ConfigureAwait(false);
+            case Actions.ShardAllocation:
+                return await SetClusterAsync(new() { ["cluster.routing.allocation.enable"] = Input("value") }, cancellationToken).ConfigureAwait(false);
+            case Actions.Rebalancing:
+                return await SetClusterAsync(new() { ["cluster.routing.rebalance.enable"] = Input("value") }, cancellationToken).ConfigureAwait(false);
+            case Actions.Watermarks:
+                return await SetClusterAsync(new()
+                {
+                    ["cluster.routing.allocation.disk.watermark.low"] = Input("low"),
+                    ["cluster.routing.allocation.disk.watermark.high"] = Input("high"),
+                    ["cluster.routing.allocation.disk.watermark.flood_stage"] = Input("flood"),
+                }, cancellationToken).ConfigureAwait(false);
+            case Actions.RecoveryBandwidth:
+                return await SetClusterAsync(new() { ["indices.recovery.max_bytes_per_sec"] = Input("value") }, cancellationToken).ConfigureAwait(false);
+            case Actions.ClusterReadOnly:
+                return await SetClusterAsync(new()
+                {
+                    ["cluster.blocks.read_only"] = Input("value") == "read-only" ? "true" : Actions.Default,
+                    ["cluster.blocks.read_only_allow_delete"] = Input("value") == "read-only-allow-delete" ? "true" : Actions.Default,
+                }, cancellationToken).ConfigureAwait(false);
+            case Actions.RequireNames:
+                return await SetClusterAsync(new() { ["action.destructive_requires_name"] = Input("value") }, cancellationToken).ConfigureAwait(false);
+            case Actions.AutoCreateIndex:
+                return await SetClusterAsync(new() { ["action.auto_create_index"] = Input("value") }, cancellationToken).ConfigureAwait(false);
             case Actions.CreateTemplate:
                 return await CreateTemplateAsync(Input("name"), Input("patterns"), Input("priority"), Input("shards"), Input("replicas"), cancellationToken).ConfigureAwait(false);
             case Actions.DeleteTemplate:
@@ -780,6 +1031,154 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
             default:
                 return Failed($"Unknown command {actionId}.");
         }
+    }
+
+    private static IReadOnlyList<string> List(string text) =>
+        text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>A password as typed: not trimmed, since spaces may be part of it.</summary>
+    private static string Secret(IReadOnlyDictionary<string, string> input, string key) => input.TryGetValue(key, out var value) ? value : "";
+
+    /// <summary>An index name rule told for another kind of object (the same rules apply to repositories and snapshots).</summary>
+    private static string Renamed(string why, string kind) =>
+        why.Replace("an index", "a " + kind, StringComparison.Ordinal).Replace("the index", "the " + kind, StringComparison.Ordinal)
+           .Replace("An index", "A " + kind, StringComparison.Ordinal);
+
+    /// <summary>The body of a restore: the indices, without the cluster state, renamed with the prefix when there is one (exposed for tests).</summary>
+    public static JObject RestoreBody(string indices, string prefix)
+    {
+        var body = new JObject { ["indices"] = indices.Length == 0 ? "*" : indices, ["include_global_state"] = false };
+        if (prefix.Length > 0)
+        {
+            body["rename_pattern"] = "(.+)";
+            body["rename_replacement"] = prefix + "$1";
+        }
+        return body;
+    }
+
+    /// <summary>Why Elasticsearch would refuse a password (it needs at least 6 characters), or null.</summary>
+    public static string? WhyNotPassword(string password) =>
+        password.Length < 6 ? "A password needs at least 6 characters." : null;
+
+    private async Task<bool> ExistsAsync(string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SendJsonAsync(HttpMethod.Get, path, null, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { return false; }
+    }
+
+    /// <summary>Creates a user; an existing one is not changed (the same request would update it).</summary>
+    private async Task<CommandResult> CreateUserAsync(string username, string password, string roles, string fullName, CancellationToken cancellationToken)
+    {
+        if (username.Length == 0) return Failed("Enter a user name.");
+        if (WhyNotPassword(password) is { } why) return Failed(why);
+        var path = "_security/user/" + EscapePath(username);
+        try { if (await ExistsAsync(path, cancellationToken).ConfigureAwait(false)) return Failed($"A user called {username} already exists."); }
+        catch (HttpRequestException ex) { return new CommandResult(ex.Message, ex.StatusCode ?? HttpStatusCode.ServiceUnavailable, false); }
+        var body = new JObject { ["password"] = password, ["roles"] = new JArray(List(roles)) };
+        if (fullName.Length > 0) body["full_name"] = fullName;
+        return await CommandAsync(HttpMethod.Post, path, body.ToString(Formatting.None), _ => $"User {username} was created.", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Gives a user exactly these roles, keeping the rest of the user (name, email, metadata) and the password.</summary>
+    private async Task<CommandResult> SetRolesAsync(string username, IReadOnlyList<string> roles, CancellationToken cancellationToken)
+    {
+        var path = "_security/user/" + EscapePath(username);
+        try
+        {
+            var answer = await SendJsonAsync(HttpMethod.Get, path, null, cancellationToken).ConfigureAwait(false);
+            if (answer[username] is not JObject user) return Failed($"The user {username} no longer exists.");
+            var body = new JObject { ["roles"] = new JArray(roles) };
+            foreach (var key in new[] { "full_name", "email", "metadata", "enabled" })
+                if (user[key] is { Type: not JTokenType.Null } value) body[key] = value;
+            return await CommandAsync(HttpMethod.Post, path, body.ToString(Formatting.None),
+                _ => roles.Count == 0 ? $"{username} has no roles now." : $"{username} now has the roles {string.Join(", ", roles)}.", cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) { return new CommandResult(ex.Message, ex.StatusCode ?? HttpStatusCode.ServiceUnavailable, false); }
+    }
+
+    /// <summary>Creates a role that allows index privileges on index patterns, and cluster privileges; an existing role is not changed.</summary>
+    private async Task<CommandResult> CreateRoleAsync(string name, IReadOnlyList<string> cluster, IReadOnlyList<string> indices, IReadOnlyList<string> privileges,
+        CancellationToken cancellationToken)
+    {
+        if (name.Length == 0) return Failed("Enter a name for the role.");
+        if (indices.Count == 0) return Failed("Enter the index patterns the role gives access to, for example logs-*.");
+        if (privileges.Count == 0) return Failed("Enter the index privileges, for example read.");
+        var path = "_security/role/" + EscapePath(name);
+        try { if (await ExistsAsync(path, cancellationToken).ConfigureAwait(false)) return Failed($"A role called {name} already exists."); }
+        catch (HttpRequestException ex) { return new CommandResult(ex.Message, ex.StatusCode ?? HttpStatusCode.ServiceUnavailable, false); }
+        var body = new JObject
+        {
+            ["cluster"] = new JArray(cluster),
+            ["indices"] = new JArray(new JObject { ["names"] = new JArray(indices), ["privileges"] = new JArray(privileges) })
+        };
+        return await CommandAsync(HttpMethod.Put, path, body.ToString(Formatting.None), _ => $"Role {name} was created.", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Sets cluster settings persistently (they survive a restart). <see cref="Actions.Default"/> or an empty value removes a
+    /// setting so its default applies again.
+    /// </summary>
+    private Task<CommandResult> SetClusterAsync(Dictionary<string, string> settings, CancellationToken cancellationToken)
+    {
+        var body = ClusterSettingsBody(settings);
+        var described = string.Join(", ", settings.Select(s => $"{s.Key} = {(IsDefault(s.Value) ? "default" : s.Value)}"));
+        return CommandAsync(HttpMethod.Put, "_cluster/settings", body.ToString(Formatting.None), _ => "Cluster settings changed: " + described + ".", cancellationToken);
+    }
+
+    private static bool IsDefault(string value) => value.Length == 0 || value == Actions.Default;
+
+    /// <summary>The body of <c>PUT _cluster/settings</c> (exposed for tests): true and false as booleans, a default as null.</summary>
+    public static JObject ClusterSettingsBody(IReadOnlyDictionary<string, string> settings)
+    {
+        var persistent = new JObject();
+        foreach (var (key, value) in settings)
+            persistent[key] = IsDefault(value) ? JValue.CreateNull() : value is "true" or "false" ? new JValue(value == "true") : new JValue(value);
+        return new JObject { ["persistent"] = persistent };
+    }
+
+    /// <summary>The commands of the connection: cluster settings, as on the Tools page of Elasticvue.</summary>
+    private static IReadOnlyList<ObjectAction> ClusterActions()
+    {
+        ObjectAction Setting(string id, string title, string question, params ObjectActionInput[] inputs) => new(id, title, "Stats")
+        {
+            Inputs = inputs, Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Change", ConfirmMessage = question
+        };
+        ObjectActionInput Choice(string label, string first, params string[] more) =>
+            new("value", label, first) { Choices = new[] { first }.Concat(more).ToArray() };
+        return new[]
+        {
+            new ObjectAction("show-cluster-settings", "Show Cluster Settings", "Series") { Query = "GET _cluster/settings?flat_settings=true" },
+            new ObjectAction("explain-allocation", "Explain Unassigned Shards", "Diagnostics") { Query = "GET _cluster/allocation/explain" },
+            new ObjectAction(Actions.RetryAllocation, "Retry Failed Shards", "Refresh")
+            {
+                StartsGroup = true, Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Retry",
+                ConfirmMessage = "Try again to allocate the shards that failed too often (after the cause, such as a full disk, is fixed)?"
+            },
+            Setting(Actions.ShardAllocation, "Shard Allocation…",
+                "Set shard allocation to {value}? With none, shards are not moved or recovered (as before a rolling restart); primaries keeps only primaries allocated.",
+                Choice("Allocate", "all", "primaries", "new_primaries", "none", Actions.Default)),
+            Setting(Actions.Rebalancing, "Shard Rebalancing…", "Set shard rebalancing to {value}?",
+                Choice("Rebalance", "all", "primaries", "replicas", "none", Actions.Default)),
+            Setting(Actions.Watermarks, "Disk Watermarks…",
+                "Set the disk watermarks to low {low}, high {high}, flood stage {flood}? Above high, shards move off a node; above flood stage, its indices become read-only.",
+                new ObjectActionInput("low", "Low (no new shards above)", "85%"), new ObjectActionInput("high", "High (shards move off above)", "90%"),
+                new ObjectActionInput("flood", "Flood stage (read-only above)", "95%")),
+            Setting(Actions.RecoveryBandwidth, "Recovery Bandwidth…", "Limit shard recovery to {value} per second per node?",
+                new ObjectActionInput("value", "Per second per node", "40mb")),
+            Setting(Actions.ClusterReadOnly, "Cluster Read-Only…",
+                "Set the cluster to {value}? read-only blocks every write and change of metadata; read-only-allow-delete still allows deleting.",
+                Choice("Mode", "off", "read-only", "read-only-allow-delete")),
+            Setting(Actions.RequireNames, "Require Names to Delete…",
+                "Set require names to delete to {value}? When true, deleting or closing indices by * or _all is refused.",
+                Choice("Require names", "true", "false", Actions.Default)),
+            Setting(Actions.AutoCreateIndex, "Automatic Index Creation…",
+                "Set automatic index creation to {value}? true creates an index when a document is written to a missing one; patterns such as +logs-*,-* allow only some.",
+                new ObjectActionInput("value", "true, false or patterns", "true", Required: false)),
+        };
     }
 
     private async Task<CommandResult> CreateTemplateAsync(string name, string patterns, string priority, string shards, string replicas,

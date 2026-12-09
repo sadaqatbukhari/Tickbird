@@ -510,3 +510,186 @@ public class ElasticsearchOperationsTests
         Assert.Equal("INDEX_CREATED", shards.Values[1][reason]);
     }
 }
+
+/// <summary>Phase 3: snapshots, users and roles, and cluster settings.</summary>
+public class ElasticsearchAdministrationTests
+{
+    private static ElasticsearchClient Client(FakeElasticsearch fake) =>
+        new(new DatabaseConnection("es", "es", "localhost", 9200, "elastic", "pw", false) { Kind = DatabaseKind.Elasticsearch }, fake);
+
+    private static Task<CommandResult> Run(ElasticsearchClient client, string group, string? name, string id, Dictionary<string, string>? input = null) =>
+        client.RunObjectActionAsync(group, name!, id, input ?? new Dictionary<string, string>());
+
+    [Fact]
+    public async Task Repositories_UsersAndRoles_AreGroupsOfTheTree()
+    {
+        var fake = new FakeElasticsearch()
+            .On("GET", "/_snapshot", """{"backups":{"type":"fs"},"archive":{"type":"s3"}}""")
+            .On("GET", "/_security/user", """{"elastic":{},"kibana_system":{},"ada":{}}""")
+            .On("GET", "/_security/role", """{"superuser":{},"readers":{}}""");
+        var client = Client(fake);
+        Assert.Equal(new[] { "archive", "backups" }, await client.GetMeasurementNamesAsync(ElasticsearchClient.RepositoriesGroup));
+        Assert.Equal(new[] { "ada", "elastic", "kibana_system" }, await client.GetMeasurementNamesAsync(ElasticsearchClient.UsersGroup));
+        Assert.Equal(new[] { "readers", "superuser" }, await client.GetMeasurementNamesAsync(ElasticsearchClient.RolesGroup));
+        foreach (var group in new[] { ElasticsearchClient.RepositoriesGroup, ElasticsearchClient.UsersGroup, ElasticsearchClient.RolesGroup })
+            Assert.False(client.HoldsData(group), group);
+    }
+
+    [Fact]
+    public async Task WithSecurityOff_UsersAndRolesAreEmpty_ButNotAllowedIsAnError()
+    {
+        var off = new FakeElasticsearch().On("GET", "/_security/user",
+            """{"error":{"type":"exception","reason":"Security must be explicitly enabled when using a [basic] license"},"status":500}""", HttpStatusCode.InternalServerError);
+        Assert.Empty(await Client(off).GetMeasurementNamesAsync(ElasticsearchClient.UsersGroup));
+        var forbidden = new FakeElasticsearch().On("GET", "/_security/role",
+            """{"error":{"type":"security_exception","reason":"action [cluster:admin/xpack/security/role/get] is unauthorized"},"status":403}""", HttpStatusCode.Forbidden);
+        await Assert.ThrowsAsync<HttpRequestException>(() => Client(forbidden).GetMeasurementNamesAsync(ElasticsearchClient.RolesGroup));
+    }
+
+    [Fact]
+    public async Task ARepository_IsRegistered_WithItsTypeAndSettings()
+    {
+        var fake = new FakeElasticsearch().On("PUT", "/_snapshot/backups", """{"acknowledged":true}""");
+        var client = Client(fake);
+        var bad = await Run(client, ElasticsearchClient.RepositoriesGroup, null, "register-repository",
+            new() { ["name"] = "backups", ["type"] = "fs", ["settings"] = "location: x" });
+        Assert.False(bad.Success);
+        Assert.Contains("JSON object", bad.Body);
+        var done = await Run(client, ElasticsearchClient.RepositoriesGroup, null, "register-repository",
+            new() { ["name"] = "backups", ["type"] = "fs", ["settings"] = """{ "location": "/mnt/backups" }""" });
+        Assert.True(done.Success, done.Body);
+        Assert.Equal("""{"type":"fs","settings":{"location":"/mnt/backups"}}""", fake.Requests.Single().Body);
+    }
+
+    [Fact]
+    public async Task Snapshots_AreCreated_Restored_AndDeleted_InTheRepository()
+    {
+        var fake = new FakeElasticsearch()
+            .On("PUT", "/_snapshot/backups/nightly-1", """{"accepted":true}""")
+            .On("POST", "/_snapshot/backups/nightly-1/_restore", """{"accepted":true}""")
+            .On("DELETE", "/_snapshot/backups/nightly-1", """{"acknowledged":true}""")
+            .On("POST", "/_snapshot/backups/_verify", """{"nodes":{"a":{},"b":{}}}""");
+        var client = Client(fake);
+
+        Assert.True((await Run(client, "Snapshot Repositories", "backups", "create-snapshot", new() { ["snapshot"] = "nightly-1", ["indices"] = "orders-*" })).Success);
+        Assert.Equal("""{"indices":"orders-*","include_global_state":false}""", fake.Requests[0].Body);
+        Assert.True((await Run(client, "Snapshot Repositories", "backups", "restore-snapshot", new() { ["snapshot"] = "nightly-1", ["indices"] = "*", ["prefix"] = "restored-" })).Success);
+        Assert.Equal("""{"indices":"*","include_global_state":false,"rename_pattern":"(.+)","rename_replacement":"restored-$1"}""", fake.Requests[1].Body);
+        Assert.True((await Run(client, "Snapshot Repositories", "backups", "delete-snapshot", new() { ["snapshot"] = "nightly-1" })).Success);
+        Assert.Equal("Repository backups works on 2 node(s).", (await Run(client, "Snapshot Repositories", "backups", "verify-repository")).Body);
+        Assert.False((await Run(client, "Snapshot Repositories", "backups", "create-snapshot", new() { ["snapshot"] = "Nightly" })).Success);
+    }
+
+    [Fact]
+    public void RestoringWithoutAPrefix_KeepsTheNames()
+    {
+        Assert.Equal("""{"indices":"orders","include_global_state":false}""", ElasticsearchClient.RestoreBody("orders", "").ToString(Newtonsoft.Json.Formatting.None));
+    }
+
+    [Fact]
+    public void ARepository_ConfirmsByTheTypedSnapshotName_AndPutsTheValuesInTheQuestion()
+    {
+        var actions = Client(new FakeElasticsearch()).GetObjectActions(ElasticsearchClient.RepositoriesGroup, "backups");
+        Assert.Equal("GET _cat/snapshots/backups?format=json", actions.Single(a => a.OpensOnDoubleClick).Query);
+        var delete = actions.Single(a => a.Id == "delete-snapshot");
+        Assert.Equal(ObjectActionConfirm.TypeName, delete.Confirm);
+        Assert.Equal("snapshot", delete.ConfirmNameInput);
+        Assert.Equal("Delete the snapshot \"nightly-1\" from backups? It cannot be restored afterwards.", delete.ConfirmText(new Dictionary<string, string> { ["snapshot"] = "nightly-1" }));
+        var restore = actions.Single(a => a.Id == "restore-snapshot");
+        Assert.Contains("prefix (none)?", restore.ConfirmText(new Dictionary<string, string> { ["snapshot"] = "s", ["indices"] = "*", ["prefix"] = "" }));
+    }
+
+    [Fact]
+    public async Task AUser_IsCreated_OnlyWhenNew_WithAPasswordLongEnough()
+    {
+        var fake = new FakeElasticsearch()
+            .On("GET", "/_security/user/elastic", """{"elastic":{}}""")
+            .On("POST", "/_security/user/ada", """{"created":true}""");
+        var client = Client(fake);
+        Assert.Contains("6 characters", (await Run(client, "Users", null, "create-user", new() { ["username"] = "ada", ["password"] = "abc" })).Body);
+        Assert.Contains("already exists", (await Run(client, "Users", null, "create-user", new() { ["username"] = "elastic", ["password"] = "secret1" })).Body);
+        var created = await Run(client, "Users", null, "create-user", new() { ["username"] = "ada", ["password"] = " secret 1 ", ["roles"] = "viewer, editor", ["full_name"] = "Ada L" });
+        Assert.True(created.Success, created.Body);
+        Assert.Equal("""{"password":" secret 1 ","roles":["viewer","editor"],"full_name":"Ada L"}""", fake.Requests.Last().Body);
+        Assert.DoesNotContain("secret", created.Body);          // the status bar never shows the password
+    }
+
+    [Fact]
+    public async Task SettingRoles_KeepsTheRestOfTheUser()
+    {
+        var fake = new FakeElasticsearch()
+            .On("GET", "/_security/user/ada", """{"ada":{"username":"ada","roles":["viewer"],"full_name":"Ada L","email":null,"metadata":{"team":"x"},"enabled":true}}""")
+            .On("POST", "/_security/user/ada", """{"created":false}""");
+        var result = await Run(Client(fake), "Users", "ada", "set-roles", new() { ["roles"] = "editor" });
+        Assert.True(result.Success, result.Body);
+        Assert.Equal("""{"roles":["editor"],"full_name":"Ada L","metadata":{"team":"x"},"enabled":true}""", fake.Requests.Last().Body);
+    }
+
+    [Theory]
+    [InlineData("change-password", "POST", "/_security/user/ada/_password")]
+    [InlineData("enable-user", "PUT", "/_security/user/ada/_enable")]
+    [InlineData("disable-user", "PUT", "/_security/user/ada/_disable")]
+    [InlineData("delete-user", "DELETE", "/_security/user/ada")]
+    public async Task UserCommands_SendTheirRequest(string id, string method, string path)
+    {
+        var fake = new FakeElasticsearch().On(method, path, "{}");
+        var result = await Run(Client(fake), "Users", "ada", id, new() { ["password"] = "longenough" });
+        Assert.True(result.Success, result.Body);
+        Assert.Equal((method, path), (fake.Requests.Single().Method, fake.Requests.Single().PathAndQuery));
+    }
+
+    [Fact]
+    public async Task ARole_GivesIndexAndClusterPrivileges()
+    {
+        var fake = new FakeElasticsearch()
+            .On("PUT", "/_security/role/readers", """{"role":{"created":true}}""")
+            .On("DELETE", "/_security/role/readers", """{"found":true}""");
+        var client = Client(fake);
+        Assert.False((await Run(client, "Roles", null, "create-role", new() { ["name"] = "readers", ["indices"] = "", ["privileges"] = "read" })).Success);
+        var created = await Run(client, "Roles", null, "create-role", new() { ["name"] = "readers", ["cluster"] = "monitor", ["indices"] = "logs-*, orders", ["privileges"] = "read,view_index_metadata" });
+        Assert.True(created.Success, created.Body);
+        Assert.Equal("""{"cluster":["monitor"],"indices":[{"names":["logs-*","orders"],"privileges":["read","view_index_metadata"]}]}""", fake.Requests.Last().Body);
+        Assert.True((await Run(client, "Roles", "readers", "delete-role")).Success);
+    }
+
+    [Fact]
+    public void TheConnection_HasTheClusterTools()
+    {
+        var actions = Client(new FakeElasticsearch()).GetObjectActions(ObjectAction.ConnectionNode, null!);
+        var titles = actions.Select(a => a.Title).ToList();
+        foreach (var title in new[] { "Show Cluster Settings", "Explain Unassigned Shards", "Retry Failed Shards", "Shard Allocation…", "Shard Rebalancing…",
+                     "Disk Watermarks…", "Recovery Bandwidth…", "Cluster Read-Only…", "Require Names to Delete…", "Automatic Index Creation…" })
+            Assert.Contains(title, titles);
+        var allocation = actions.Single(a => a.Id == "shard-allocation");
+        Assert.Equal(new[] { "all", "primaries", "new_primaries", "none", "(default)" }, allocation.Inputs.Single().Choices);
+        Assert.All(actions.Where(a => a.Query == null), a => Assert.Equal(ObjectActionConfirm.Confirm, a.Confirm));
+    }
+
+    [Theory]
+    [InlineData("shard-allocation", "none", """{"persistent":{"cluster.routing.allocation.enable":"none"}}""")]
+    [InlineData("shard-allocation", "(default)", """{"persistent":{"cluster.routing.allocation.enable":null}}""")]
+    [InlineData("rebalancing", "replicas", """{"persistent":{"cluster.routing.rebalance.enable":"replicas"}}""")]
+    [InlineData("recovery-bandwidth", "100mb", """{"persistent":{"indices.recovery.max_bytes_per_sec":"100mb"}}""")]
+    [InlineData("require-names", "true", """{"persistent":{"action.destructive_requires_name":true}}""")]
+    [InlineData("auto-create-index", "+logs-*,-*", """{"persistent":{"action.auto_create_index":"+logs-*,-*"}}""")]
+    [InlineData("cluster-read-only", "read-only", """{"persistent":{"cluster.blocks.read_only":true,"cluster.blocks.read_only_allow_delete":null}}""")]
+    [InlineData("cluster-read-only", "off", """{"persistent":{"cluster.blocks.read_only":null,"cluster.blocks.read_only_allow_delete":null}}""")]
+    public async Task ClusterSettings_ArePersistent_AndADefaultRemovesThem(string id, string value, string body)
+    {
+        var fake = new FakeElasticsearch().On("PUT", "/_cluster/settings", """{"acknowledged":true}""");
+        var result = await Run(Client(fake), ObjectAction.ConnectionNode, null, id, new() { ["value"] = value });
+        Assert.True(result.Success, result.Body);
+        Assert.Equal(body, fake.Requests.Single().Body);
+    }
+
+    [Fact]
+    public async Task Watermarks_SetAllThree()
+    {
+        var fake = new FakeElasticsearch().On("PUT", "/_cluster/settings", """{"acknowledged":true}""");
+        var result = await Run(Client(fake), ObjectAction.ConnectionNode, null, "watermarks", new() { ["low"] = "80%", ["high"] = "88%", ["flood"] = "93%" });
+        Assert.True(result.Success, result.Body);
+        Assert.Contains("watermark.high = 88%", result.Body);
+        Assert.Equal("""{"persistent":{"cluster.routing.allocation.disk.watermark.low":"80%","cluster.routing.allocation.disk.watermark.high":"88%","cluster.routing.allocation.disk.watermark.flood_stage":"93%"}}""",
+            fake.Requests.Single().Body);
+    }
+}
