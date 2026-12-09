@@ -296,6 +296,21 @@ namespace Tickbird.Core.Data
         #region Records
 
         /// <summary>
+        /// The table a query result was read from, as the record methods take it, or null when its rows cannot be edited
+        /// (joins, aggregates, several statements). The default reads a plain <c>SELECT … FROM table</c>.
+        /// </summary>
+        public virtual string FindRecordTable(string query)
+        {
+            var name = RecordQuery.FindTable(query);
+            if (name == null) return null;
+            var parts = RecordQuery.Parts(name);
+            if (parts.Count == 1) return parts[0];
+            // schema.table works for the PostgreSQL family; an InfluxQL retention policy in the name does not.
+            var schemas = Connection.Kind is Providers.DatabaseKind.TimescaleDb or Providers.DatabaseKind.CrateDb;
+            return schemas && parts.Count == 2 ? parts[0] + "." + parts[1] : null;
+        }
+
+        /// <summary>
         /// The columns of a table or measurement and which of them identify a record (see <see cref="RecordSchema"/>).
         /// Databases that cannot edit records do not override this.
         /// </summary>
@@ -331,6 +346,24 @@ namespace Tickbird.Core.Data
             throw new NotSupportedException("Converting queries is not supported for this database.");
 
         #endregion Translate
+
+        #region Object actions
+
+        /// <summary>
+        /// The database's own commands for a node of the tree: a group (<paramref name="measurement"/> is null) or one of its
+        /// objects. Empty for databases that have none.
+        /// </summary>
+        public virtual IReadOnlyList<ObjectAction> GetObjectActions(string database, string measurement) => Array.Empty<ObjectAction>();
+
+        /// <summary>
+        /// Runs one of <see cref="GetObjectActions"/> with the values the user typed. Returns what happened, as a sentence the
+        /// user can read; a failure is returned, not thrown.
+        /// </summary>
+        public virtual Task<CommandResult> RunObjectActionAsync(string database, string measurement, string actionId,
+            IReadOnlyDictionary<string, string> input, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("This database has no such command.");
+
+        #endregion Object actions
 
         #region Server
 

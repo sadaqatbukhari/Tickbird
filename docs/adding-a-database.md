@@ -46,6 +46,11 @@ top level to three groups (Indices, Aliases, Data Streams) where others have dat
 `ResultSeries` (`Data/Elasticsearch/ElasticsearchResults`), and adds a query-tab action through the `TranslateQuery` capability
 (SQL into Query DSL). Its tests answer HTTP from a fake `HttpMessageHandler`, so they need no server.
 
+Commands that only one database has go in the tree's right-click menu without new UI code: override
+`GetObjectActions` to describe them (title, values to ask for, how to confirm, which groups to read again) and
+`RunObjectActionAsync` to run them (see `Data/ObjectActions.cs`; Elasticsearch uses it for index, alias and data stream
+commands). `FindRecordTable` says which table a query result can be edited in, for a database whose queries are not SQL.
+
 ## Design patterns that make this reusable
 
 | Pattern | Where | What it saves |

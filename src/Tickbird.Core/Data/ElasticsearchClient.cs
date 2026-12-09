@@ -54,7 +54,8 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
 
     private const DatabaseCapabilities Capabilities =
         DatabaseCapabilities.TagKeys | DatabaseCapabilities.TagValues | DatabaseCapabilities.FieldKeys
-        | DatabaseCapabilities.Diagnostics | DatabaseCapabilities.TranslateQuery;
+        | DatabaseCapabilities.Diagnostics | DatabaseCapabilities.TranslateQuery | DatabaseCapabilities.Statistics
+        | DatabaseCapabilities.AllRecordOperations;
 
     /// <summary>How Elasticsearch looks in the app.</summary>
     public static readonly DatabaseProfile Profile = new(DatabaseKind.Elasticsearch, "Elasticsearch", HttpPort, isSql: true,
@@ -471,6 +472,381 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         };
     }
 
+    // ------------------------------------------------------------------ documents (insert, edit, delete a record)
+
+    /// <summary>A search of named indices can be edited (see <see cref="ElasticsearchDocuments.FindSearchTarget"/>); SQL results have no <c>_id</c>.</summary>
+    public override string FindRecordTable(string query) => ElasticsearchDocuments.FindSearchTarget(query)!;
+
+    /// <summary>The edit form of the searched index, alias or pattern: <c>_index</c>, <c>_id</c> and the fields of its mapping.</summary>
+    public override async Task<RecordSchema> GetRecordSchemaAsync(string database, string table)
+    {
+        Require(table, nameof(table));
+        var mapping = await GetJsonAsync(EscapePath(table) + "/_mapping").ConfigureAwait(false) as JObject ?? new JObject();
+        return ElasticsearchDocuments.SchemaOf(table, mapping);
+    }
+
+    /// <summary>
+    /// Indexes a new document into the index typed in <c>_index</c> (or the searched one), with the id typed in <c>_id</c> (or
+    /// one Elasticsearch makes up). A document that already has that id is not replaced. Waits for the next refresh, so running
+    /// the search again shows it.
+    /// </summary>
+    public override async Task<CommandResult> InsertRecordAsync(string database, RecordSchema schema, IReadOnlyDictionary<string, object> values)
+    {
+        var index = Text(values, ElasticsearchDocuments.IndexColumn) ?? schema.Table;
+        if (ElasticsearchDocuments.IsPattern(index))
+            return Failed($"{index} names several indices. Type the index the document goes into in the _index box.");
+        var id = Text(values, ElasticsearchDocuments.IdColumn);
+        var fields = values.Where(v => v.Key is not (ElasticsearchDocuments.IndexColumn or ElasticsearchDocuments.IdColumn))
+            .Select(v => new KeyValuePair<string, object?>(v.Key, v.Value));
+        var document = ElasticsearchDocuments.ToDocument(schema, fields);
+        if (!document.HasValues) return Failed("Enter a value for at least one field.");
+        var path = id == null ? $"{EscapePath(index)}/_doc?refresh=wait_for" : $"{EscapePath(index)}/_create/{Uri.EscapeDataString(id)}?refresh=wait_for";
+        return await CommandAsync(HttpMethod.Post, path, document.ToString(Formatting.None),
+            answer => $"Document {(string?)answer["_id"]} was added to {(string?)answer["_index"] ?? index}.").ConfigureAwait(false);
+    }
+
+    /// <summary>Changes the fields that were edited (a partial update: the other fields of the document stay as they are).</summary>
+    public override async Task<CommandResult> UpdateRecordAsync(string database, RecordSchema schema,
+        IReadOnlyDictionary<string, object> original, IReadOnlyDictionary<string, object> changes)
+    {
+        if (DocumentOf(original) is not { } document) return Failed("The result does not include _index and _id, so the document cannot be found.");
+        var (index, id) = document;
+        if (changes.Keys.Any(k => k is ElasticsearchDocuments.IndexColumn or ElasticsearchDocuments.IdColumn))
+            return Failed("The index and id of a document cannot be changed. Insert a new document instead.");
+        var doc = ElasticsearchDocuments.ToDocument(schema, changes.Select(c => new KeyValuePair<string, object?>(c.Key, c.Value)));
+        var body = new JObject { ["doc"] = doc }.ToString(Formatting.None);
+        return await CommandAsync(HttpMethod.Post, $"{EscapePath(index)}/_update/{Uri.EscapeDataString(id)}?refresh=wait_for", body,
+            answer => (string?)answer["result"] == "noop" ? $"Document {id} already had those values." : $"Document {id} in {index} was changed.").ConfigureAwait(false);
+    }
+
+    public override async Task<CommandResult> DeleteRecordAsync(string database, RecordSchema schema, IReadOnlyDictionary<string, object> original)
+    {
+        if (DocumentOf(original) is not { } document) return Failed("The result does not include _index and _id, so the document cannot be found.");
+        var (index, id) = document;
+        return await CommandAsync(HttpMethod.Delete, $"{EscapePath(index)}/_doc/{Uri.EscapeDataString(id)}?refresh=wait_for", null,
+            _ => $"Document {id} was deleted from {index}.").ConfigureAwait(false);
+    }
+
+    private static (string Index, string Id)? DocumentOf(IReadOnlyDictionary<string, object> record)
+    {
+        var index = Text(record, ElasticsearchDocuments.IndexColumn);
+        var id = Text(record, ElasticsearchDocuments.IdColumn);
+        return index == null || id == null ? null : (index, id);
+    }
+
+    private static string? Text(IReadOnlyDictionary<string, object> values, string key) =>
+        values.TryGetValue(key, out var value) && Convert.ToString(value, CultureInfo.InvariantCulture) is { Length: > 0 } text ? text.Trim() : null;
+
+    // ------------------------------------------------------------------ tree actions (indices, aliases, data streams)
+
+    /// <summary>The ids of <see cref="GetObjectActions"/>.</summary>
+    public static class Actions
+    {
+        public const string CreateIndex = "create-index", AddAlias = "add-alias", RemoveAlias = "remove-alias",
+            Refresh = "refresh", Flush = "flush", ClearCache = "clear-cache", ForceMerge = "forcemerge",
+            Open = "open", Close = "close", ReadOnly = "read-only", Writable = "writable",
+            DeleteDocuments = "delete-documents", DeleteIndex = "delete-index",
+            Rollover = "rollover", DeleteDataStream = "delete-data-stream";
+    }
+
+    public override IReadOnlyList<ObjectAction> GetObjectActions(string database, string measurement)
+    {
+        if (string.IsNullOrEmpty(measurement))
+            return database switch
+            {
+                IndicesGroup => new[]
+                {
+                    new ObjectAction(Actions.CreateIndex, "Create Index…", "CreateDatabase")
+                    {
+                        Inputs = new[] { new ObjectActionInput("name", "Name"), new ObjectActionInput("shards", "Primary shards", "1"), new ObjectActionInput("replicas", "Replicas", "1") },
+                        Reloads = new[] { IndicesGroup }
+                    }
+                },
+                AliasesGroup => new[]
+                {
+                    new ObjectAction(Actions.AddAlias, "Add Alias…", "CreateDatabase")
+                    {
+                        Inputs = new[] { new ObjectActionInput("alias", "Alias"), new ObjectActionInput("index", "Index or pattern") },
+                        Reloads = new[] { AliasesGroup }
+                    }
+                },
+                _ => Array.Empty<ObjectAction>()
+            };
+
+        var path = EscapePath(measurement);
+        switch (database)
+        {
+            case AliasesGroup:
+                return new[]
+                {
+                    new ObjectAction("show-alias", "Show Indices", "Series") { Query = $"GET _alias/{path}" },
+                    new ObjectAction(Actions.RemoveAlias, "Remove Alias", "DropMeasurement")
+                    {
+                        StartsGroup = true, Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Remove",
+                        ConfirmMessage = $"Remove the alias \"{measurement}\" from every index it points at? The indices and their documents stay.",
+                        Reloads = new[] { AliasesGroup }, RemovesObject = true
+                    }
+                };
+            case DataStreamsGroup:
+                return new[]
+                {
+                    new ObjectAction("show-stream", "Show Details", "Series") { Query = $"GET _data_stream/{path}" },
+                    new ObjectAction(Actions.Rollover, "Roll Over", "Refresh")
+                    {
+                        StartsGroup = true, Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Roll Over",
+                        ConfirmMessage = $"Roll over \"{measurement}\"? New documents go to a new backing index from now on."
+                    },
+                    new ObjectAction(Actions.DeleteDataStream, "Delete Data Stream", "DropMeasurement")
+                    {
+                        StartsGroup = true, Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Delete",
+                        ConfirmMessage = $"Delete the data stream \"{measurement}\" and all of its backing indices? All of its documents are permanently deleted.",
+                        Reloads = new[] { DataStreamsGroup }, RemovesObject = true
+                    }
+                };
+            default:
+                return new[]
+                {
+                    new ObjectAction("show-settings", "Show Settings", "Series") { Query = $"GET {path}/_settings" },
+                    new ObjectAction("show-stats", "Show Stats", "Stats") { Query = $"GET {path}/_stats" },
+                    new ObjectAction(Actions.Refresh, "Refresh Index", "Refresh") { StartsGroup = true },
+                    new ObjectAction(Actions.Flush, "Flush", "Refresh"),
+                    new ObjectAction(Actions.ClearCache, "Clear Cache", "Refresh"),
+                    new ObjectAction(Actions.ForceMerge, "Force Merge…", "Refresh")
+                    {
+                        Inputs = new[] { new ObjectActionInput("segments", "Merge to this many segments", "1") },
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Merge",
+                        ConfirmMessage = $"Force merge \"{measurement}\"? On a large index this takes long and uses much disk and CPU; do it on indices that no longer get writes."
+                    },
+                    new ObjectAction(Actions.AddAlias, "Add Alias…", "CreateDatabase")
+                    {
+                        StartsGroup = true, Inputs = new[] { new ObjectActionInput("alias", "Alias") }, Reloads = new[] { AliasesGroup }
+                    },
+                    new ObjectAction(Actions.ReadOnly, "Make Read-Only", "Users")
+                    {
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Make Read-Only",
+                        ConfirmMessage = $"Block writes to \"{measurement}\"? Documents can still be searched; adding, changing and deleting them fails until it is made writable."
+                    },
+                    new ObjectAction(Actions.Writable, "Make Writable", "Users")
+                    {
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Make Writable",
+                        ConfirmMessage = $"Allow writes to \"{measurement}\" again?"
+                    },
+                    new ObjectAction(Actions.Open, "Open Index", "Connect")
+                    {
+                        Confirm = ObjectActionConfirm.Confirm, ConfirmButton = "Open", ConfirmMessage = $"Open \"{measurement}\" so it can be searched and written again?"
+                    },
+                    new ObjectAction(Actions.Close, "Close Index", "Disconnect")
+                    {
+                        Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Close",
+                        ConfirmMessage = $"Close \"{measurement}\"? It can no longer be searched or written until it is opened again. Its documents are kept."
+                    },
+                    new ObjectAction(Actions.DeleteDocuments, "Delete All Documents", "DropSeries")
+                    {
+                        StartsGroup = true, Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Delete",
+                        ConfirmMessage = $"Delete every document of \"{measurement}\"? The index and its mapping stay. The documents are permanently deleted."
+                    },
+                    new ObjectAction(Actions.DeleteIndex, "Delete Index", "DropMeasurement")
+                    {
+                        Confirm = ObjectActionConfirm.TypeName, ConfirmButton = "Delete",
+                        ConfirmMessage = $"Delete the index \"{measurement}\"? The index, its mapping and all of its documents are permanently deleted.",
+                        Reloads = new[] { IndicesGroup, AliasesGroup }, RemovesObject = true
+                    },
+                };
+        }
+    }
+
+    public override async Task<CommandResult> RunObjectActionAsync(string database, string measurement, string actionId,
+        IReadOnlyDictionary<string, string> input, CancellationToken cancellationToken = default)
+    {
+        string Input(string key) => input.TryGetValue(key, out var value) ? value.Trim() : "";
+        var name = measurement ?? "";
+        var path = EscapePath(name);
+        switch (actionId)
+        {
+            case Actions.CreateIndex:
+            {
+                var index = Input("name");
+                if (ElasticsearchDocuments.WhyNotIndexName(index) is { } why) return Failed(why);
+                if (!int.TryParse(Input("shards"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var shards) || shards < 1)
+                    return Failed("Primary shards must be a whole number of at least 1.");
+                if (!int.TryParse(Input("replicas"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var replicas) || replicas < 0)
+                    return Failed("Replicas must be a whole number of at least 0.");
+                var body = new JObject { ["settings"] = new JObject { ["number_of_shards"] = shards, ["number_of_replicas"] = replicas } };
+                return await CommandAsync(HttpMethod.Put, EscapePath(index), body.ToString(Formatting.None), _ => $"Index {index} was created.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.AddAlias:
+            {
+                var alias = Input("alias");
+                var target = string.IsNullOrEmpty(measurement) ? Input("index") : name;
+                if (alias.Length == 0) return Failed("Enter the name of the alias.");
+                if (target.Length == 0) return Failed("Enter the index (or pattern) the alias points at.");
+                var body = new JObject { ["actions"] = new JArray(new JObject { ["add"] = new JObject { ["index"] = target, ["alias"] = alias } }) };
+                return await CommandAsync(HttpMethod.Post, "_aliases", body.ToString(Formatting.None), _ => $"Alias {alias} now points at {target}.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.RemoveAlias:
+            {
+                var indices = (await GetAliasesAsync().ConfigureAwait(false)).TryGetValue(name, out var list) ? list : new List<string>();
+                if (indices.Count == 0) return Failed($"The alias {name} no longer exists.");
+                var body = new JObject { ["actions"] = new JArray(new JObject { ["remove"] = new JObject { ["indices"] = new JArray(indices), ["alias"] = name } }) };
+                return await CommandAsync(HttpMethod.Post, "_aliases", body.ToString(Formatting.None), _ => $"Alias {name} was removed.", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.Refresh:
+                return await CommandAsync(HttpMethod.Post, path + "/_refresh", null, _ => $"Index {name} was refreshed.", cancellationToken).ConfigureAwait(false);
+            case Actions.Flush:
+                return await CommandAsync(HttpMethod.Post, path + "/_flush", null, _ => $"Index {name} was flushed.", cancellationToken).ConfigureAwait(false);
+            case Actions.ClearCache:
+                return await CommandAsync(HttpMethod.Post, path + "/_cache/clear", null, _ => $"The caches of {name} were cleared.", cancellationToken).ConfigureAwait(false);
+            case Actions.ForceMerge:
+            {
+                if (!int.TryParse(Input("segments"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var segments) || segments < 1)
+                    return Failed("The number of segments must be a whole number of at least 1.");
+                return await CommandAsync(HttpMethod.Post, $"{path}/_forcemerge?max_num_segments={segments}", null,
+                    _ => $"Index {name} was merged to at most {segments} segment(s).", cancellationToken).ConfigureAwait(false);
+            }
+            case Actions.Open:
+                return await CommandAsync(HttpMethod.Post, path + "/_open", null, _ => $"Index {name} is open.", cancellationToken).ConfigureAwait(false);
+            case Actions.Close:
+                return await CommandAsync(HttpMethod.Post, path + "/_close", null, _ => $"Index {name} is closed.", cancellationToken).ConfigureAwait(false);
+            case Actions.ReadOnly:
+                return await CommandAsync(HttpMethod.Put, path + "/_settings", new JObject { ["index.blocks.write"] = true }.ToString(Formatting.None),
+                    _ => $"Index {name} is read-only.", cancellationToken).ConfigureAwait(false);
+            case Actions.Writable:
+                return await CommandAsync(HttpMethod.Put, path + "/_settings",
+                    new JObject { ["index.blocks.write"] = JValue.CreateNull(), ["index.blocks.read_only"] = JValue.CreateNull(), ["index.blocks.read_only_allow_delete"] = JValue.CreateNull() }.ToString(Formatting.None),
+                    _ => $"Index {name} can be written again.", cancellationToken).ConfigureAwait(false);
+            case Actions.DeleteDocuments:
+                return await CommandAsync(HttpMethod.Post, path + "/_delete_by_query?conflicts=proceed&refresh=true",
+                    new JObject { ["query"] = new JObject { ["match_all"] = new JObject() } }.ToString(Formatting.None),
+                    answer => $"{(long?)answer["deleted"] ?? 0} document(s) were deleted from {name}.", cancellationToken).ConfigureAwait(false);
+            case Actions.DeleteIndex:
+                return await CommandAsync(HttpMethod.Delete, path, null, _ => $"Index {name} was deleted.", cancellationToken).ConfigureAwait(false);
+            case Actions.Rollover:
+                return await CommandAsync(HttpMethod.Post, path + "/_rollover", null,
+                    answer => $"{name} now writes to {(string?)answer["new_index"]}.", cancellationToken).ConfigureAwait(false);
+            case Actions.DeleteDataStream:
+                return await CommandAsync(HttpMethod.Delete, "_data_stream/" + path, null, _ => $"Data stream {name} was deleted.", cancellationToken).ConfigureAwait(false);
+            default:
+                return Failed($"Unknown command {actionId}.");
+        }
+    }
+
+    /// <summary>Sends a change and describes the answer; an error answer becomes a failed result with its message.</summary>
+    private async Task<CommandResult> CommandAsync(HttpMethod method, string path, string? body, Func<JToken, string> describe,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var answer = await SendJsonAsync(method, path, body, cancellationToken).ConfigureAwait(false);
+            return new CommandResult(describe(answer), HttpStatusCode.OK, true);
+        }
+        catch (HttpRequestException ex)
+        {
+            return new CommandResult(ex.Message, ex.StatusCode ?? HttpStatusCode.ServiceUnavailable, false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Failed(ex.Message);
+        }
+    }
+
+    private static CommandResult Failed(string message) => new(message, HttpStatusCode.BadRequest, false);
+
+    // ------------------------------------------------------------------ statistics (the cluster dashboard)
+
+    /// <summary>
+    /// The cluster at a glance, as the Statistics view shows it: a Cluster summary (health, nodes, documents, storage, heap,
+    /// disk), the Nodes (role, CPU, heap, disk, load) and the Indices (health, status, documents, size). A part the user may
+    /// not read says so instead of failing the whole view.
+    /// </summary>
+    public override async Task<ServerStats> GetStatsAsync()
+    {
+        var stats = new ServerStats();
+        stats.Custom["Cluster"] = new[] { await PartAsync("Cluster", ClusterSummaryAsync).ConfigureAwait(false) };
+        stats.Custom["Nodes"] = new[] { await PartAsync("Nodes", () => CatAsync("Nodes",
+            "_cat/nodes?format=json&h=name,ip,node.role,master,cpu,heap.percent,ram.percent,disk.used_percent,load_1m,uptime,version&s=name")).ConfigureAwait(false) };
+        stats.Custom["Indices"] = new[] { await PartAsync("Indices", () => CatAsync("Indices",
+            "_cat/indices?format=json&h=index,health,status,pri,rep,docs.count,docs.deleted,store.size,pri.store.size,creation.date.string&s=index",
+            row => !IsHidden((string?)row["index"] ?? ""))).ConfigureAwait(false) };
+        return stats;
+    }
+
+    private static async Task<ResultSeries> PartAsync(string name, Func<Task<ResultSeries>> read)
+    {
+        try { return await read().ConfigureAwait(false); }
+        catch (HttpRequestException ex)
+        {
+            return new ResultSeries(name, new List<string> { "error" }, new Dictionary<string, string>(),
+                new List<IList<object>> { new List<object> { ex.Message } });
+        }
+    }
+
+    private async Task<ResultSeries> CatAsync(string name, string path, Func<JObject, bool>? keep = null)
+    {
+        var rows = await GetJsonAsync(path).ConfigureAwait(false) as JArray ?? new JArray();
+        var kept = keep == null ? rows : new JArray(rows.OfType<JObject>().Where(keep));
+        return ElasticsearchResults.FromArray(kept, name);
+    }
+
+    private async Task<ResultSeries> ClusterSummaryAsync()
+    {
+        var health = await GetJsonAsync("_cluster/health").ConfigureAwait(false);
+        JToken? cluster = null;
+        try { cluster = await GetJsonAsync("_cluster/stats").ConfigureAwait(false); }
+        catch (HttpRequestException) { /* needs the monitor privilege; health alone still says much */ }
+        return ElasticsearchResults.Properties(ClusterSummary(health, cluster), "Cluster");
+    }
+
+    /// <summary>The rows of the Cluster summary from <c>_cluster/health</c> and <c>_cluster/stats</c> (exposed for tests).</summary>
+    public static JObject ClusterSummary(JToken health, JToken? cluster)
+    {
+        var summary = new JObject
+        {
+            ["Cluster"] = health["cluster_name"],
+            ["Health"] = health["status"],
+            ["Nodes"] = health["number_of_nodes"],
+            ["Data nodes"] = health["number_of_data_nodes"],
+            ["Primary shards"] = health["active_primary_shards"],
+            ["Active shards"] = health["active_shards"],
+            ["Relocating shards"] = health["relocating_shards"],
+            ["Initializing shards"] = health["initializing_shards"],
+            ["Unassigned shards"] = health["unassigned_shards"],
+            ["Pending tasks"] = health["number_of_pending_tasks"],
+        };
+        if (cluster != null)
+        {
+            summary["Indices"] = cluster["indices"]?["count"];
+            summary["Documents"] = cluster["indices"]?["docs"]?["count"];
+            summary["Deleted documents"] = cluster["indices"]?["docs"]?["deleted"];
+            summary["Storage"] = Bytes(cluster["indices"]?["store"]?["size_in_bytes"]);
+            summary["Versions"] = string.Join(", ", (cluster["nodes"]?["versions"] as JArray ?? new JArray()).Select(v => (string?)v));
+            var heapUsed = (long?)cluster["nodes"]?["jvm"]?["mem"]?["heap_used_in_bytes"];
+            var heapMax = (long?)cluster["nodes"]?["jvm"]?["mem"]?["heap_max_in_bytes"];
+            if (heapUsed != null && heapMax is > 0) summary["JVM heap"] = $"{Bytes(heapUsed)} of {Bytes(heapMax)} ({Percent(heapUsed.Value, heapMax.Value)})";
+            var diskTotal = (long?)cluster["nodes"]?["fs"]?["total_in_bytes"];
+            var diskFree = (long?)cluster["nodes"]?["fs"]?["available_in_bytes"];
+            if (diskTotal is > 0 && diskFree != null)
+                summary["Disk"] = $"{Bytes(diskTotal - diskFree)} used of {Bytes(diskTotal)} ({Percent(diskTotal.Value - diskFree.Value, diskTotal.Value)})";
+        }
+        foreach (var empty in summary.Properties().Where(p => p.Value.Type == JTokenType.Null || (p.Value.Type == JTokenType.String && string.IsNullOrEmpty((string?)p.Value))).ToList())
+            empty.Remove();
+        return summary;
+    }
+
+    private static string Percent(long part, long whole) => (100.0 * part / whole).ToString("0", CultureInfo.InvariantCulture) + "%";
+
+    /// <summary>A size in bytes as people read it: 812 B, 4.2 MB, 1.5 GB.</summary>
+    public static string? Bytes(JToken? token) => token == null || token.Type == JTokenType.Null ? null : Bytes((long)token);
+
+    public static string Bytes(long? bytes)
+    {
+        if (bytes == null) return "";
+        string[] units = { "B", "KB", "MB", "GB", "TB", "PB" };
+        double value = bytes.Value;
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+        return (unit == 0 ? value.ToString("0", CultureInfo.InvariantCulture) : value.ToString("0.#", CultureInfo.InvariantCulture)) + " " + units[unit];
+    }
+
     // ------------------------------------------------------------------ HTTP
 
     private Task<JToken> GetJsonAsync(string path) => SendJsonAsync(HttpMethod.Get, path, null);
@@ -593,8 +969,6 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         Unsupported<CommandResult>("Index documents with a query: POST my-index/_doc { … }");
     public override Task<CommandResult> WriteAsync(string database, IEnumerable<DataPoint> points, string retentionPolicy = null) =>
         Unsupported<CommandResult>("Index documents with a query: POST _bulk");
-    public override Task<ServerStats> GetStatsAsync() =>
-        Unsupported<ServerStats>("Use GET _nodes/stats or GET _cluster/stats from a query tab.");
     public override Task<IEnumerable<DatabaseUser>> GetUsersAsync() =>
         Unsupported<IEnumerable<DatabaseUser>>("Manage Elasticsearch users in Kibana or with the _security API.");
     public override Task<CommandResult> CreateUserAsync(string username, string password, bool isAdmin) =>

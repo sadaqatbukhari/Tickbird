@@ -195,14 +195,8 @@ public sealed class ResultsView : UserControl
     {
         get
         {
-            if (Database == null || Supported() == DatabaseCapabilities.None) return null;
-            var name = RecordQuery.FindTable(Query);
-            if (name == null) return null;
-            var parts = RecordQuery.Parts(name);
-            if (parts.Count == 1) return parts[0];
-            // schema.table works for the PostgreSQL family; an InfluxQL retention policy in the name does not.
-            var schemas = Client?.Connection.Kind is DatabaseKind.TimescaleDb or DatabaseKind.CrateDb;
-            return schemas && parts.Count == 2 ? parts[0] + "." + parts[1] : null;
+            if (Database == null || Client == null || Supported() == DatabaseCapabilities.None) return null;
+            return Client.FindRecordTable(Query!);
         }
     }
 

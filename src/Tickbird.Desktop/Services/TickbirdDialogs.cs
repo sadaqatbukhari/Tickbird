@@ -27,6 +27,23 @@ public static class TickbirdDialogs
         return await dialog.ShowAsync(owner) ? name.Text!.Trim() : null;
     }
 
+    /// <summary>
+    /// Asks for the values a tree command of the database needs (the name of a new index, an alias). Returns them by input
+    /// name, or null when cancelled.
+    /// </summary>
+    public static async Task<Dictionary<string, string>?> ObjectActionInputAsync(Window owner, ObjectAction action, string subject)
+    {
+        var title = action.Title.TrimEnd('…', '.', ' ');
+        var boxes = action.Inputs.Select(i => (Input: i, Box: Ui.Text(i.Default))).ToList();
+        foreach (var (input, box) in boxes) box.Name = "ActionInput_" + input.Name;
+        var rows = new List<(string, Control)> { ("For:", new TextBlock { Text = subject }) };
+        rows.AddRange(boxes.Select(b => (b.Input.Label + ":", (Control)b.Box)));
+        var dialog = new FormDialog(title, title.Split(' ')[0], rows.ToArray());
+        dialog.Validate = () => boxes.FirstOrDefault(b => b.Input.Required && string.IsNullOrWhiteSpace(b.Box.Text)) is { Box: not null } missing
+            ? $"Enter a value for {missing.Input.Label}." : null;
+        return await dialog.ShowAsync(owner) ? boxes.ToDictionary(b => b.Input.Name, b => b.Box.Text?.Trim() ?? "") : null;
+    }
+
     public static async Task<RetentionPolicyInput?> RetentionPolicyAsync(Window owner, RetentionPolicy? existing, DatabaseProfile? profile = null)
     {
         var creating = existing == null;

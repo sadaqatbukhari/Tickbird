@@ -65,13 +65,13 @@ public class ElasticsearchSettingsTests
     {
         var profile = ElasticsearchClient.Profile;
         foreach (var supported in new[] { DatabaseCapabilities.FieldKeys, DatabaseCapabilities.TagKeys, DatabaseCapabilities.TagValues,
-                     DatabaseCapabilities.Diagnostics, DatabaseCapabilities.TranslateQuery })
+                     DatabaseCapabilities.Diagnostics, DatabaseCapabilities.TranslateQuery, DatabaseCapabilities.Statistics,
+                     DatabaseCapabilities.EditRecords, DatabaseCapabilities.InsertRecords, DatabaseCapabilities.DeleteRecords })
             Assert.True(profile.Supports(supported), supported.ToString());
         foreach (var missing in new[] { DatabaseCapabilities.RetentionPolicies, DatabaseCapabilities.ContinuousQueries, DatabaseCapabilities.Backfill,
                      DatabaseCapabilities.Users, DatabaseCapabilities.Privileges, DatabaseCapabilities.CreateDatabase, DatabaseCapabilities.DropDatabase,
                      DatabaseCapabilities.Series, DatabaseCapabilities.DropSeries, DatabaseCapabilities.DropMeasurement, DatabaseCapabilities.WriteData,
-                     DatabaseCapabilities.EditRecords, DatabaseCapabilities.InsertRecords, DatabaseCapabilities.DeleteRecords, DatabaseCapabilities.RunningQueries,
-                     DatabaseCapabilities.Statistics })
+                     DatabaseCapabilities.RunningQueries })
             Assert.False(profile.Supports(missing), missing.ToString());
         // Only Elasticsearch converts queries; the others keep their commands as they were.
         foreach (var other in Enum.GetValues<DatabaseKind>().Where(k => k != DatabaseKind.Elasticsearch).Select(DatabaseProfiles.Get))
@@ -651,7 +651,6 @@ public class ElasticsearchClientTests
         var client = Client(fake);
         await Assert.ThrowsAsync<NotSupportedException>(() => client.GetRetentionPoliciesAsync("Indices"));
         await Assert.ThrowsAsync<NotSupportedException>(() => client.GetUsersAsync());
-        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetRecordSchemaAsync("Indices", "logs"));
         await Assert.ThrowsAsync<NotSupportedException>(() => client.DropMeasurementAsync("Indices", "logs"));
         Assert.Empty(fake.Requests);
     }

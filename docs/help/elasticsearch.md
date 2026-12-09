@@ -64,8 +64,35 @@ it when it first starts). A connection string can carry it as `?fingerprint=…`
 
 Right-click an index for **New Query**, **Show Keyword Fields**, **Show Keyword Values** and **Show Mapping** (every field
 with its type, objects flattened as `host.name`, multi-fields as `message.keyword`). **Diagnostics** on the connection shows
-the version and cluster health. Commands that do not apply (retention policies, continuous queries, users, record editing...)
-are hidden.
+the version and cluster health. Commands that do not apply (retention policies, continuous queries, users...) are hidden.
+
+### Managing indices, aliases and data streams
+
+The right-click menu also has the commands of Elasticsearch itself:
+
+| On | Commands |
+| --- | --- |
+| **Indices** group | **Create Index…** (name, primary shards, replicas). |
+| **Aliases** group | **Add Alias…** (alias, and the index or pattern it points at). |
+| An index | **Show Settings**, **Show Stats** (open a query tab with `GET index/_settings` or `_stats`); **Refresh Index**, **Flush**, **Clear Cache**, **Force Merge…**; **Add Alias…**, **Make Read-Only**, **Make Writable**, **Open Index**, **Close Index**; **Delete All Documents**, **Delete Index**. |
+| An alias | **Show Indices**, **Remove Alias** (from every index it points at; the indices stay). |
+| A data stream | **Show Details**, **Roll Over**, **Delete Data Stream**. |
+
+Refresh, flush and clear cache run at once. The others ask first, and what deletes documents or makes an index unavailable
+(close, delete all documents, delete an index or data stream) asks you to type its name. The status bar says what happened;
+the tree reads again the groups that changed. A command you are not allowed to run shows the error of Elasticsearch.
+
+### Cluster dashboard
+
+**Show Statistics** on the connection shows the cluster at a glance; **Refresh** reads it again.
+
+| Statistic | Shows |
+| --- | --- |
+| **Cluster** | Health, nodes, shards (active, relocating, initializing, unassigned), indices, documents, storage, versions, JVM heap and disk use. |
+| **Nodes** | One row per node: role, master, CPU, heap, RAM and disk use, load, uptime and version (`_cat/nodes`). |
+| **Indices** | One row per index: health, status, shards, replicas, documents, size and creation date (`_cat/indices`). |
+
+A user without the `monitor` privilege sees the health and an error in the parts it may not read.
 
 ## 3. Queries
 
@@ -109,6 +136,21 @@ Anything else is **SQL**, run with the `_sql` endpoint (up to 10,000 rows).
 | Anything else | Property and value rows. |
 
 Filter, export (CSV, JSON), chart and map work as for the other databases.
+
+### Editing documents
+
+The result of a search of named indices (`GET logs/_search`, `POST logs-*/_search`, and the 100 documents a double-click
+opens) has an **Actions** menu:
+
+- **Insert Record…** adds a document. Leave `_id` empty for an id made by Elasticsearch; an id that already exists is not
+  replaced. When the search uses a pattern or alias, type the index in `_index`.
+- **Edit Record…** changes the selected document. Only the fields you change are sent (`_update` with a partial `doc`); the
+  others stay. `_index` and `_id` cannot be changed.
+- **Delete Record…** deletes the selected document.
+
+Each one shows what will change and asks first, and waits for the index to refresh so running the search again shows it.
+The form lists the fields of the mapping; a dotted name such as `customer.name` becomes an object. Numbers and booleans are
+typed for their field; type arrays and nested fields as JSON (`["a","b"]`). SQL results cannot be edited (they have no `_id`).
 
 ## 5. When something fails
 

@@ -121,7 +121,7 @@ public static class RecordEditing
         if (schema == null) return false;
         if (schema.WhyNotIdentifiable(resultColumns) is { } why) { await Dialogs.ShowMessageAsync(owner, "Delete record", why); return false; }
         var shown = original.Select(p => new KeyValuePair<string, string>(p.Key, RecordValues.ToText(p.Value)));
-        var extra = schema.KeyIsFixed
+        var extra = schema.KeyIsFixed && schema.Columns.Any(c => c.IsTime)
             ? $"\n\nThis deletes the whole point at that time with those tags, including fields that are not shown."
             : "";
         var message = $"Delete this record from {table}?\n\n{Lines(shown)}{extra}\n\nThis cannot be undone.";

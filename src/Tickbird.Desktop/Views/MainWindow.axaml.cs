@@ -268,8 +268,11 @@ public partial class MainWindow : Window
             var node = Node;
             if (node == null || node.Kind == NodeKind.Loading) { e.Cancel = true; return; }
             var c = Vm.Commands;
+            // A database with commands of its own (Elasticsearch) shows those instead of the shared ones it cannot run.
+            var ownActions = node.Kind is NodeKind.Database or NodeKind.Measurement ? ObjectActionsOf(node) : Array.Empty<ObjectAction>();
             void Add(string header, string icon, Func<Task> action, bool enabled = true)
             {
+                if (!enabled && ownActions.Count > 0) return;
                 var item = new MenuItem { Header = header, IsEnabled = enabled, Icon = new Image { Source = ShellIcons.Get(icon), Width = 20, Height = 20 } };
                 item.Click += async (_, _) => await Run(action);
                 menu.Items.Add(item);
@@ -312,6 +315,18 @@ public partial class MainWindow : Window
                     Add("Drop " + words.Measurement, "DropMeasurement", () => Do(DropMeasurement), c.DropMeasurement);
                     Add(words.DropSeries, "DropSeries", () => Do(DropSeries), c.DropSeries);
                     break;
+            }
+            // The database's own commands (Elasticsearch: create, refresh, close or delete an index; add or remove an alias).
+            if (node.Kind is NodeKind.Database or NodeKind.Measurement)
+            {
+                var actions = ownActions;
+                if (actions.Count > 0) menu.Items.Add(new Separator());
+                for (var i = 0; i < actions.Count; i++)
+                {
+                    var action = actions[i];
+                    if (action.StartsGroup && i > 0) menu.Items.Add(new Separator());
+                    Add(action.Title, action.Icon, () => RunObjectAction(node, action));
+                }
             }
         };
         Tree.ContextMenu = menu;
@@ -754,6 +769,69 @@ public partial class MainWindow : Window
         var parent = node.Parent;
         parent.Children.Remove(node);
         Vm.SelectedNode = parent;
+    }
+
+    // ------------------------------------------------------------------ the database's own commands on a tree node
+
+    private IReadOnlyList<ObjectAction> ObjectActionsOf(TreeNodeViewModel node)
+    {
+        try
+        {
+            var client = app.Connect(node.Connection);
+            return node.Kind == NodeKind.Database ? client.GetObjectActions(node.Name, null!) : client.GetObjectActions(node.Parent!.Name, node.Name);
+        }
+        catch (Exception) { return Array.Empty<ObjectAction>(); }
+    }
+
+    /// <summary>
+    /// Runs a command of the database on a group or object of the tree: asks for its values, confirms it (by typing the name
+    /// for one that deletes data), runs it, says what happened, and reads again the groups whose lists it changed.
+    /// </summary>
+    private async Task RunObjectAction(TreeNodeViewModel node, ObjectAction action)
+    {
+        var database = node.Kind == NodeKind.Database ? node.Name : node.Parent!.Name;
+        var measurement = node.Kind == NodeKind.Measurement ? node.Name : null;
+        if (action.Query != null)
+        {
+            var view = OpenQueryTab(node.Connection, database, action.Query, measurement);
+            await Task.Yield();          // the view must be attached before it can show dialogs on failure
+            await view.ExecuteAsync();
+            return;
+        }
+        var input = new Dictionary<string, string>();
+        if (action.Inputs.Count > 0)
+        {
+            var typed = await TickbirdDialogs.ObjectActionInputAsync(this, action, measurement ?? database);
+            if (typed == null) return;
+            input = typed;
+        }
+        var subject = measurement ?? database;
+        switch (action.Confirm)
+        {
+            case ObjectActionConfirm.Confirm when !await Dialogs.ConfirmAsync(this, action.Title.TrimEnd('…'), action.ConfirmMessage ?? $"{action.Title.TrimEnd('…')} {subject}?"):
+                return;
+            case ObjectActionConfirm.TypeName when !await Dialogs.ConfirmByNameAsync(this, action.Title.TrimEnd('…'),
+                    $"{action.ConfirmMessage ?? action.Title.TrimEnd('…') + " " + subject + "?"} (on {node.Connection.Name})", subject, action.ConfirmButton):
+                return;
+        }
+        var result = await app.Connect(node.Connection).RunObjectActionAsync(database, measurement!, action.Id, input);
+        if (!result.Success)
+        {
+            await Dialogs.ShowErrorAsync(this, result.Body, action.Title.TrimEnd('…') + " failed");
+            return;
+        }
+        var connectionNode = node.Kind == NodeKind.Database ? node.Parent! : node.Parent!.Parent!;
+        if (action.RemovesObject && node.Kind == NodeKind.Measurement && node.Parent is { } parent)
+        {
+            parent.Children.Remove(node);
+            Vm.SelectedNode = parent;
+        }
+        foreach (var group in connectionNode.Children.Where(g => g.Kind == NodeKind.Database && action.Reloads.Contains(g.Name)).ToList())
+        {
+            app.Schemas.Invalidate(group.Connection.Id, group.Name);
+            if (!group.NeedsLoad) await RefreshNode(group);
+        }
+        Vm.Status = result.Body;
     }
 
     private async Task DropSeries(TreeNodeViewModel node)
