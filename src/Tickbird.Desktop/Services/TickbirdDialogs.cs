@@ -595,7 +595,7 @@ public static class TickbirdDialogs
         panel.Children.Add(new TextBlock
         {
             Text = "Browse, query, chart and map your time series data, and manage servers, users and retention " +
-                   "policies. Supports InfluxDB 1.x (InfluxQL), InfluxDB 3.x (SQL), TimescaleDB and CrateDB, with more databases planned.",
+                   "policies. Supports InfluxDB 1.x (InfluxQL), InfluxDB 3.x (SQL), TimescaleDB, CrateDB and Elasticsearch, with more databases planned.",
             TextWrapping = Avalonia.Media.TextWrapping.Wrap, Opacity = 0.85
         });
         panel.Children.Add(new TextBlock { Text = "Version " + version, Margin = new Thickness(0, 6, 0, 0) });
