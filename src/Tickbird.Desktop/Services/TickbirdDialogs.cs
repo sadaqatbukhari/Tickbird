@@ -537,22 +537,22 @@ public static class TickbirdDialogs
 
         var test = new Button { Content = ConnectionDialogLayout.ActionContent("Test connection", "M4,0 L4,4 M10,0 L10,4 M2,4 L12,4 L12,7 C12,12 2,12 2,7 Z M7,11 L7,15") };
         test.Classes.Add("editorAction");
-        // Design C: the test shows which step failed and what to try; a passing test offers the databases found.
-        var testing = new CancellationTokenSource();
-        dialog.Closed += (_, _) => testing.Cancel();
+        // Design C: the test opens its own dialog, which shows every step, the failed one with what to try, and on success
+        // the databases found.
         test.Click += async (_, _) =>
         {
             var connection = Build(existing?.Id ?? Guid.NewGuid().ToString(), clean: true);
-            if (ConnectionAdvisor.FirstError(connection) is { } problem) { ConnectionDialogPanels.RenderProblem(parts!.TestResult, problem); return; }
+            var result = new ConnectionTestDialog(connection.Profile.DisplayName + " on " + ConnectionAdvisor.CleanHost(connection.Host));
+            _ = result.ShowDialog(dialog);
+            if (ConnectionAdvisor.FirstError(connection) is { } problem) { result.ShowProblem(problem); return; }
             test.IsEnabled = false;
-            ConnectionDialogPanels.RenderBusy(parts!.TestResult);
             try
             {
-                var report = await DiagnosticsFactory().RunAsync(connection, testing.Token);
-                ConnectionDialogPanels.RenderReport(parts.TestResult, report, connection.Profile, database);
+                var report = await DiagnosticsFactory().RunAsync(connection, result.Cancellation);
+                result.ShowReport(report, connection.Profile, database);
             }
-            catch (OperationCanceledException) { /* the dialog was closed */ }
-            catch (Exception ex) { ConnectionDialogPanels.RenderProblem(parts.TestResult, ex.Message); }
+            catch (OperationCanceledException) { /* the result was closed */ }
+            catch (Exception ex) { result.ShowProblem(ex.Message); }
             finally { test.IsEnabled = true; }
         };
         var ping = new Button { Content = ConnectionDialogLayout.ActionContent("Ping", "M7,5 L7,9 M4,3 C1,5 1,9 4,11 M10,3 C13,5 13,9 10,11 M1,0 C-3,4 -3,10 1,14 M13,0 C17,4 17,10 13,14") };

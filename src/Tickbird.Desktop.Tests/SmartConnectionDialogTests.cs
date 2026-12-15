@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -55,7 +56,10 @@ public class SmartConnectionDialogTests
     private static TextBox Host(FormDialog d) => Named<TextBox>(d, "ConnectionHost");
     private static TextBox Secret(FormDialog d) => Named<TextBox>(d, "ConnectionSecret");
     private static StackPanel Advice(FormDialog d) => Named<StackPanel>(d, "ConnectionAdvice");
-    private static StackPanel TestResult(FormDialog d) => Named<StackPanel>(d, "ConnectionTestResult");
+    // The result of Test connection is its own dialog over the editor.
+    private static ConnectionTestDialog? TestDialogOf(FormDialog d) => d.OwnedWindows.OfType<ConnectionTestDialog>().SingleOrDefault();
+    private static ConnectionTestDialog TestResult(FormDialog d) => TestDialogOf(d) ?? throw new Xunit.Sdk.XunitException("no test dialog");
+    private static T InTest<T>(FormDialog d, string name) where T : Control => TestResult(d).GetLogicalDescendants().OfType<T>().Single(c => c.Name == name);
     private static TextBox Database(FormDialog d) => d.GetLogicalDescendants().OfType<TextBox>().Single(t => t.Watermark == "Enter database name");
     private static TextBox User(FormDialog d) => d.GetLogicalDescendants().OfType<TextBox>().Single(t => t.Watermark == "Enter username");
     private static TextBox Name(FormDialog d) => d.GetLogicalDescendants().OfType<TextBox>().First();
@@ -88,11 +92,22 @@ public class SmartConnectionDialogTests
         return await result;
     }
 
+    // INFLUX_SCREENSHOT_DIR: save a picture of the window, to look at the design.
+    private static void Shot(Window window, string name)
+    {
+        var target = Environment.GetEnvironmentVariable("INFLUX_SCREENSHOT_DIR");
+        if (string.IsNullOrEmpty(target)) return;
+        Directory.CreateDirectory(target);
+        window.UpdateLayout();
+        Pump();
+        window.CaptureRenderedFrame()?.Save(Path.Combine(target, name));
+    }
+
     private static async Task RunTest(FormDialog d)
     {
         var button = TestButton(d);
         button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        await WaitFor(() => button.IsEnabled && TestResult(d).IsVisible && !TextsIn(TestResult(d)).Contains("Testing the connection…"));
+        await WaitFor(() => button.IsEnabled && TestDialogOf(d) is { } shown && !TextsIn(shown).Contains("Testing the connection…"));
     }
 
     // ------------------------------------------------------------------ A: paste and go
@@ -405,13 +420,16 @@ public class SmartConnectionDialogTests
             Assert.Contains("✔", texts);
             Assert.Contains(texts, t => t.Contains("The password was rejected for \"crate\"."));
             Assert.Contains(texts, t => t.Contains("A new CrateDB accepts the user crate with no password."));
-            Assert.Empty(TestResult(dialog).GetLogicalDescendants().OfType<Button>());          // no Details link: the steps are already shown
+            Assert.Contains("Connection failed", texts);
+            Assert.Contains("Failed at: Sign in", texts);
+            Shot(TestResult(dialog), "test-connection-failed.png");
+            Assert.DoesNotContain(TestResult(dialog).GetLogicalDescendants().OfType<Button>(), b => b.Name == "ConnectionTestDetails");
         }
         finally { owner.Close(); }
     }
 
     [AvaloniaFact]
-    public async Task APassingTest_IsOneLine_WithDetailsOnDemand()
+    public async Task APassingTest_SaysConnected_AndShowsTheSteps()
     {
         var tester = new FakeTester(_ => Passing());
         using var _ = await UseTester(tester);
@@ -420,16 +438,19 @@ public class SmartConnectionDialogTests
         {
             Choose(dialog, "CrateDB");
             await RunTest(dialog);
-            Assert.Contains(TextsIn(TestResult(dialog)), t => t.Contains("Connected to CrateDB 5.9.2 in 12 ms."));
-            var steps = Named<StackPanel>(dialog, "ConnectionTestSteps");
-            Assert.False(steps.IsVisible);
-            var details = Named<Button>(dialog, "ConnectionTestDetails");
-            details.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.True(steps.IsVisible);
-            Assert.Equal("Hide details", details.Content);
-            details.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert.False(steps.IsVisible);
+            var texts = TextsIn(TestResult(dialog));
+            Assert.Contains("Connected", texts);
+            Assert.Contains("CrateDB 5.9.2 · 12 ms", texts);
+            Assert.True(InTest<Grid>(dialog, "ConnectionTestSteps").IsVisible);                // the steps, without a Details button
+            Shot(TestResult(dialog), "test-connection-passed.png");
+            Assert.DoesNotContain(TestResult(dialog).GetLogicalDescendants().OfType<Button>(), b => b.Name == "ConnectionTestDetails");
             Assert.Empty(TestResult(dialog).GetLogicalDescendants().OfType<ComboBox>());        // CrateDB has no database to pick
+
+            // Close returns to the editor; the form is as it was.
+            InTest<Button>(dialog, "ConnectionTestClose").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Pump();
+            Assert.Null(TestDialogOf(dialog));
+            Assert.True(dialog.IsVisible);
         }
         finally { owner.Close(); }
     }
@@ -444,7 +465,7 @@ public class SmartConnectionDialogTests
         {
             Choose(dialog, "TimescaleDB");
             await RunTest(dialog);
-            var picker = Named<ComboBox>(dialog, "ConnectionTestDatabases");
+            var picker = InTest<ComboBox>(dialog, "ConnectionTestDatabases");
             Assert.Equal(new[] { "(all databases)", "metrics", "logs", "postgres" }, picker.Items.Cast<string>());
             Assert.Equal(0, picker.SelectedIndex);
 
@@ -469,7 +490,7 @@ public class SmartConnectionDialogTests
             Choose(dialog, "TimescaleDB");
             Database(dialog).Text = "logs";
             await RunTest(dialog);
-            Assert.Equal(2, Named<ComboBox>(dialog, "ConnectionTestDatabases").SelectedIndex);
+            Assert.Equal(2, InTest<ComboBox>(dialog, "ConnectionTestDatabases").SelectedIndex);
         }
         finally { owner.Close(); }
     }
@@ -510,8 +531,7 @@ public class SmartConnectionDialogTests
             TestButton(dialog).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Pump();
             Assert.Empty(tester.Tested);
-            Assert.True(TestResult(dialog).IsVisible);
-            Assert.Contains(TextsIn(Named<Border>(dialog, "ConnectionTestFailure")), t => t.Contains("HTTP port"));
+            Assert.Contains(TextsIn(InTest<Grid>(dialog, "ConnectionTestFailure")), t => t.Contains("HTTP port"));
         }
         finally { owner.Close(); }
     }
@@ -526,8 +546,8 @@ public class SmartConnectionDialogTests
         {
             var button = TestButton(dialog);
             button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => button.IsEnabled && TestResult(dialog).GetLogicalDescendants().OfType<Border>().Any(b => b.Name == "ConnectionTestFailure"));
-            Assert.Contains(TextsIn(Named<Border>(dialog, "ConnectionTestFailure")), t => t.Contains("the probe broke"));
+            await WaitFor(() => button.IsEnabled && TestDialogOf(dialog)?.GetLogicalDescendants().OfType<Grid>().Any(b => b.Name == "ConnectionTestFailure") == true);
+            Assert.Contains(TextsIn(InTest<Grid>(dialog, "ConnectionTestFailure")), t => t.Contains("the probe broke"));
         }
         finally { owner.Close(); }
     }
@@ -536,7 +556,7 @@ public class SmartConnectionDialogTests
     public async Task TheTestResult_IsHiddenUntilATestIsRun()
     {
         var (owner, dialog, _) = await Open();
-        try { Assert.False(TestResult(dialog).IsVisible); }
+        try { Assert.Null(TestDialogOf(dialog)); }
         finally { owner.Close(); }
     }
 }

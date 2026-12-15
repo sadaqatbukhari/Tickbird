@@ -16,7 +16,7 @@ internal static class ConnectionDialogLayout
     private static readonly IBrush Blue = Brush.Parse("#176FC1");
 
     /// <summary>The parts of the dialog that change with the chosen database.</summary>
-    internal sealed record Parts(TextBlock DatabaseLabel, TextBlock Hint, TextBox Url, TextBlock UrlNote, StackPanel Advice, StackPanel TestResult)
+    internal sealed record Parts(TextBlock DatabaseLabel, TextBlock Hint, TextBox Url, TextBlock UrlNote, StackPanel Advice)
     {
         /// <summary>The rows a database with a single address box (Elasticsearch) hides: the connection string, host and port, Use SSL.</summary>
         public Control[] HostRows { get; init; } = Array.Empty<Control>();
@@ -163,7 +163,6 @@ internal static class ConnectionDialogLayout
         generalHeading.Margin = new Thickness(0, 0, 0, 12);
         generalHeading.Padding = new Thickness(0);
         var advice = new StackPanel { Name = "ConnectionAdvice", Spacing = 4, Margin = new Thickness(0, 8, 0, 0), IsVisible = false };
-        var testResult = new StackPanel { Name = "ConnectionTestResult", Spacing = 6, Margin = new Thickness(0, 14, 0, 0), IsVisible = false };
         var body = new StackPanel { Margin = new Thickness(24, 18, 24, 20), Children =
         {
             generalHeading, general, Section("SERVER"), serverFields, hint, advice,
@@ -187,9 +186,8 @@ internal static class ConnectionDialogLayout
             tlsOptions.HorizontalAlignment = HorizontalAlignment.Stretch;
             body.Children.Add(tlsOptions);
         }
-        body.Children.Add(testResult);
         dialog.SetBody(body);
-        return new Parts(databaseLabel, hint, url, urlNote, advice, testResult)
+        return new Parts(databaseLabel, hint, url, urlNote, advice)
         {
             HostRows = new Control[] { urlLabel, url, hostLabel, addressGrid, ssl },
             AddressRows = address == null ? Array.Empty<Control>() : new Control[] { addressLabel, address },
