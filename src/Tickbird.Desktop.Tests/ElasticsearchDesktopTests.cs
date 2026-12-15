@@ -249,6 +249,61 @@ public class ElasticsearchDesktopTests
     }
 
     [AvaloniaFact]
+    public async Task EditingAUserAndPassword_ShowsBoth()
+    {
+        var existing = new DatabaseConnection("1", "PROD", "172.20.20.28", 9200, "elastic", "pw", true) { Kind = DatabaseKind.Elasticsearch };
+        var (owner, dialog, _) = await Open(existing);
+        try
+        {
+            Pump();
+            dialog.UpdateLayout();
+            Assert.True(Named<RadioButton>(dialog, "ConnectionAuthBasic").IsChecked);
+            Assert.True(User(dialog).IsEffectivelyVisible, "user box hidden");
+            Assert.True(User(dialog).Bounds.Height > 0, "user box has no height");
+            Assert.Equal("elastic", User(dialog).Text);
+            Assert.True(Named<TextBox>(dialog, "ConnectionSecret").IsEffectivelyVisible, "password box hidden");
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task ClickingTheSignInChoices_ShowsTheirFields()
+    {
+        var existing = new DatabaseConnection("1", "PROD", "172.20.20.28", 9200, null, null, true) { Kind = DatabaseKind.Elasticsearch };
+        var (owner, dialog, _) = await Open(existing);
+        try
+        {
+            var secret = Named<TextBox>(dialog, "ConnectionSecret");
+            Assert.True(Named<RadioButton>(dialog, "ConnectionAuthNone").IsChecked);
+            Assert.False(User(dialog).IsVisible);
+            void Click(string name)
+            {
+                // A real mouse click, as the user does it (a raised Click event does not check a radio button).
+                dialog.UpdateLayout();
+                var radio = Named<RadioButton>(dialog, name);
+                var at = Avalonia.VisualExtensions.TranslatePoint(radio, new Avalonia.Point(8, radio.Bounds.Height / 2), dialog)!.Value;
+                Avalonia.Headless.HeadlessWindowExtensions.MouseDown(dialog, at, Avalonia.Input.MouseButton.Left);
+                Avalonia.Headless.HeadlessWindowExtensions.MouseUp(dialog, at, Avalonia.Input.MouseButton.Left);
+                Pump();
+                Assert.True(radio.IsChecked, name + " was not checked by the click");
+            }
+
+            Click("ConnectionAuthBasic");
+            Assert.True(User(dialog).IsVisible);
+            Assert.True(secret.IsVisible);
+            Click("ConnectionAuthApiKey");
+            Assert.False(User(dialog).IsVisible);
+            Assert.True(secret.IsVisible);
+            Click("ConnectionAuthNone");
+            Assert.False(secret.IsVisible);
+            Click("ConnectionAuthBasic");
+            Assert.True(User(dialog).IsVisible);
+            Assert.True(secret.IsVisible);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task TheSignInChoice_ShowsOnlyItsFields()
     {
         var (owner, dialog, result) = await Open(null);

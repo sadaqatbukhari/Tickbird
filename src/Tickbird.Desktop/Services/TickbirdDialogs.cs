@@ -319,7 +319,10 @@ public static class TickbirdDialogs
         DatabaseProfile Selected() => profiles[Math.Max(0, server.SelectedIndex)];
         // Elasticsearch: one address box, and a choice of sign-in.
         static bool OneAddress(DatabaseProfile p) => p.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey && p.SupportsCertificateFingerprint;
-        Auth authChoiceValue() => authNone.IsChecked == true ? Auth.None : authKey.IsChecked == true ? Auth.ApiKey : Auth.Basic;
+        // The sign-in chosen, kept from the button that was checked: while a click moves the choice, the old button may
+        // still read as checked, so the three are not read together.
+        var chosenAuth = authNone.IsChecked == true ? Auth.None : authKey.IsChecked == true ? Auth.ApiKey : Auth.Basic;
+        Auth authChoiceValue() => chosenAuth;
         var shownProfile = Selected();
         ConnectionDialogLayout.Parts? parts = null;
         // The address box text written by the dialog: TextChanged arrives later than the change, so it is remembered rather than flagged.
@@ -366,8 +369,13 @@ public static class TickbirdDialogs
             else if (parts != null && !addressHasFocus()) ShowAddress();
         }
         server.SelectionChanged += (_, _) => UpdateFields(true);
-        foreach (var option in new[] { authNone, authBasic, authKey })
-            option.IsCheckedChanged += (_, _) => { if (option.IsChecked == true) UpdateFields(false); };
+        foreach (var (option, value) in new[] { (authNone, Auth.None), (authBasic, Auth.Basic), (authKey, Auth.ApiKey) })
+            option.IsCheckedChanged += (_, _) =>
+            {
+                if (option.IsChecked != true || chosenAuth == value) return;
+                chosenAuth = value;
+                UpdateFields(false);
+            };
 
         // The address box and the host, port and Use SSL it stands for are kept in step.
         void ShowAddress()
