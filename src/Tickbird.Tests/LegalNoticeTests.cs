@@ -29,6 +29,7 @@ public class LegalNoticeTests
     [InlineData("README.md")]
     [InlineData("docs/help/timescaledb.md")]
     [InlineData("docs/help/cratedb.md")]
+    [InlineData("docs/help/elasticsearch.md")]
     public void TheDocumentation_HasTheFullNotice(string file)
     {
         var text = RepoFile(file);

@@ -6,17 +6,17 @@
 **Tickbird is a cross-platform desktop client for exploring and managing time series databases. It currently supports [InfluxDB](https://www.influxdata.com/time-series-platform/influxdb/) (1.x and 3.x), [TimescaleDB](https://www.timescale.com/), [CrateDB](https://cratedb.com/) and [Elasticsearch](https://www.elastic.co/elasticsearch), and is built so that more databases (such as QuestDB) can be added.**
 
 Its inspiration comes from other similar database management tools such as [SQL Server Management Studio](https://en.wikipedia.org/wiki/SQL_Server_Management_Studio)
-. Tickbird supports InfluxDB 1.x, InfluxDB 3.x, TimescaleDB and CrateDB.
+. Tickbird supports InfluxDB 1.x, InfluxDB 3.x, TimescaleDB, CrateDB and Elasticsearch.
 The 1.x integration uses InfluxData's official `InfluxDB.Client` package, the 3.x
-integration uses the official `InfluxDB3.Client` package, and TimescaleDB and CrateDB use the
-[Npgsql](https://www.npgsql.org/) PostgreSQL driver.
+integration uses the official `InfluxDB3.Client` package, TimescaleDB and CrateDB use the
+[Npgsql](https://www.npgsql.org/) PostgreSQL driver, and Elasticsearch (and OpenSearch) is reached over its REST API.
 
 ## Current Release Features
 
 * **InfluxDB 1.x and 3.x connections** - Choose the server generation when creating or editing a connection.
 * **TimescaleDB** - Manage a TimescaleDB (PostgreSQL) server with the same tools as InfluxDB: databases, hypertables, tags and fields, chunks, retention policies, continuous aggregates, backfill, roles and privileges, running queries, diagnostics and statistics. See [Working with TimescaleDB](#working-with-timescaledb).
 * **CrateDB** - Browse and manage a CrateDB cluster over its PostgreSQL protocol: tables in all schemas, text columns and other columns, partitions, users and privileges, running jobs, nodes and health. The toolbar shows only what CrateDB can do. See [Working with CrateDB](#working-with-cratedb).
-* **Elasticsearch** - Browse indices, aliases and data streams, open an index's documents and mapping, run Query DSL requests or SQL, and convert SQL into Query DSL. See the [Elasticsearch help](docs/help/elasticsearch.md).
+* **Elasticsearch** - Browse indices, aliases and data streams, open an index's documents and mapping, run Query DSL requests or SQL, and convert SQL into Query DSL. See [Working with Elasticsearch](#working-with-elasticsearch).
 * **Built for more databases** - Each database is described by a profile (what it can do, its words and defaults) and one client class, and the tree, menus, query editor, results, charts and maps are shared. See [adding a database](docs/adding-a-database.md).
 * **Official InfluxData clients** - Both integrations use the standard packages maintained by InfluxData.
 * **InfluxDB 3 SQL support** - Browse databases and tables, run SQL queries, write data, and perform health checks.
@@ -64,6 +64,7 @@ The following are planned features that are not yet implemented in the current v
    - [Connection Groups](#connection-groups)
    - [Working with TimescaleDB](#working-with-timescaledb)
    - [Working with CrateDB](#working-with-cratedb)
+   - [Working with Elasticsearch](#working-with-elasticsearch)
  - [Connecting to a Server](#connecting-to-a-server)
  - [Working with Connections](#working-with-connections)
    - [Showing Server Diagnostics](#showing-server-diagnostics)
@@ -173,11 +174,11 @@ Press the **Create** button to add your first InfluxDB connection using the **Co
 
 Use the Connection Settings dialog to configure the details of the InfluxDB connection:
 
- * **URL** - Optional. Paste a connection string such as `postgresql://app:pw@db.example.com:5433/metrics?sslmode=require`, `crate://crate@localhost:5434` or `https://influx.example.com:8181/telemetry?token=...` and the server, host, port, user, password or token, database and SSL are filled in. The box is cleared afterwards so a password does not stay on screen. `postgresql://` means TimescaleDB, `crate://` CrateDB; `http(s)://` means InfluxDB 1.x, or 3.x on port 8181.
+ * **URL** - Optional. Paste a connection string such as `postgresql://app:pw@db.example.com:5433/metrics?sslmode=require`, `crate://crate@localhost:5434` or `https://influx.example.com:8181/telemetry?token=...` and the server, host, port, user, password or token, database and SSL are filled in. The box is cleared afterwards so a password does not stay on screen. `postgresql://` means TimescaleDB, `crate://` CrateDB, `elasticsearch://` Elasticsearch; `http(s)://` means InfluxDB 1.x, 3.x on port 8181, or Elasticsearch on port 9200.
  * **Name** - The name of the connection. This is the label you will see when working with this connection. While it is still the default it follows your choices, for example `crate@localhost`; a name you type is never replaced.
  * **Version** - Select the database: **InfluxDB 1.x**, **InfluxDB 3.x**, **TimescaleDB**, **CrateDB** or **Elasticsearch**. The port, the sign-in fields and the available commands follow your choice.
  * **Group** - Optional. Pick an existing group or type a new name, for example `PROD`. See [Connection Groups](#connection-groups).
- * **Address** - The InfluxDB server's host URI. Exclude protocol information. **Port** is filled in to the right.
+ * **Address** - The InfluxDB server's host URI. Exclude protocol information. **Port** is filled in to the right. For Elasticsearch this is one **URL** box instead (see [Working with Elasticsearch](#working-with-elasticsearch)).
  * **Database** - The database to use for the connection. Leave this blank to list all databases _(requires admin privileges)_.
  * **Username / Password** - Credentials for an InfluxDB 1.x connection.
  * **API Token** - Bearer token for an InfluxDB 3.x connection.
@@ -257,6 +258,26 @@ Choose **CrateDB** as the **Version** in the connection dialog. The dialog has n
 Retention policies, continuous queries, backfill and creating or dropping a database do not exist in CrateDB, so their toolbar buttons are hidden while a CrateDB connection is selected. Queries are CrateDB SQL, with `date_bin()`, `date_trunc()` and the `sys` tables in the IntelliSense list.
 
 More help: [CrateDB help](docs/help/cratedb.md) has a query cookbook, how each tool behaves, the differences to keep in mind and troubleshooting. Sample data for trying it is in [docs/sample-data](docs/sample-data).
+
+### Working with Elasticsearch
+
+Choose **Elasticsearch** as the **Version** in the connection dialog. It works with Elasticsearch 7.x, 8.x and 9.x and with OpenSearch. In place of the host, port and SSL boxes the dialog has one **URL** box, for example `https://localhost:9200`: `https://` turns on SSL and a URL without a port uses `9200`. For a cluster, list its nodes separated by commas (`https://es1:9200, https://es2:9200`); when a node cannot be reached the next one is used. **Sign in** offers **None**, **User and password** (a new Elasticsearch 8 has the user `elastic`) or **API key**, and shows only the boxes of your choice. **Certificate options** hold **Skip TLS certificate verification** and a **Certificate fingerprint**, which trusts a self-signed cluster (or its CA) without turning the check off.
+
+| In Tickbird (InfluxDB) | In Elasticsearch |
+| --- | --- |
+| Database | The groups **Indices**, **Aliases** and **Data Streams**, and **Index Templates**, **Snapshot Repositories**, **Users** and **Roles** |
+| Measurement | Index, alias or data stream (hidden indices, starting with `.`, are left out). Double-click opens its first 100 documents |
+| Tag Keys / Tag Values | **Keyword Fields** (`keyword`, `ip`, `boolean`...) and their most common values (up to 500) |
+| Field Keys | **Mapping**: every field with its type, objects flattened as `host.name` |
+| Drop Series | **Delete All Documents** (the index and its mapping stay) |
+| Show Queries | Running tasks (`_tasks`); **Kill Query** cancels one |
+| Diagnostics / Statistics | Version and cluster health; cluster, nodes, disk allocation, indices, shards and shard recovery |
+
+The right-click menus also have Elasticsearch's own commands: create, refresh, flush, force merge, open, close, make read-only and delete indices; add and remove aliases; roll over data streams; create and simulate index templates; register repositories and create, restore and delete snapshots; create users and roles, change passwords and set roles; and cluster tools such as shard allocation, disk watermarks and cluster read-only. Commands that change or delete something ask first, and those that delete documents ask you to type the name.
+
+A query tab takes a request as in Kibana Dev Tools (`GET logs-*/_search` and a JSON body on the next lines; any endpoint works), a bare JSON body (searched across all indices) or SQL (run with `_sql`, up to 10,000 rows). The **SQL | Query DSL** switch above the editor converts SQL into Query DSL with `_sql/translate` and keeps both versions, so you can switch back and forth. Search results show one row per document with `_index`, `_id`, `_score` and the `_source` fields flattened; aggregations show one table per bucket aggregation. Retention policies, continuous queries and backfill do not exist in Elasticsearch, so their toolbar buttons are hidden.
+
+More help: [Elasticsearch help](docs/help/elasticsearch.md) has the connection options in detail, every command, a query cookbook, what your account needs, the differences to keep in mind and troubleshooting. Sample data for trying it is in [docs/sample-data](docs/sample-data) (`elasticsearch.sh`).
 
 ## Connecting to a Server
 
@@ -434,6 +455,7 @@ How a record is found depends on the database:
 * **TimescaleDB and CrateDB** - By the table's primary key. A table without one is matched on all of its columns, and if more than one identical row exists nothing is changed. The result must include the key columns (or use `SELECT *`).
 * **InfluxDB 1.x** - A record is a point: its **time and tags identify it** and cannot be edited (insert a new point and delete the old one instead). Editing writes the changed fields over the point; deleting removes the whole point at that time with those tags, including fields that are not shown. Times with more precision than Tickbird can read back may not be found; the point is then reported as not found and nothing is changed.
 * **InfluxDB 3.x** - Insert and Edit only. It has no delete statement, so Delete is hidden.
+* **Elasticsearch** - By the document's `_index` and `_id`, which cannot be edited. This works on the result of a search of named indices (`GET logs/_search`, or the documents a double-click opens), not on SQL results. Editing sends only the changed fields; Insert with an empty `_id` lets Elasticsearch make one.
 
 ### Charting Query Results
 

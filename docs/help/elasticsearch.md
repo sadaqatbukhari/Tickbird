@@ -1,7 +1,10 @@
 # Elasticsearch help
 
 Tickbird connects to Elasticsearch (7.x, 8.x, 9.x) and OpenSearch over the REST API. You can browse indices, aliases and data
-streams, read an index's documents and mapping, run Query DSL requests and SQL, and turn SQL into Query DSL.
+streams, read an index's documents and mapping, run Query DSL requests and SQL, and turn SQL into Query DSL. This guide
+covers what the [README](../../README.md#working-with-elasticsearch) does not: starting a server, a query cookbook, how each
+tool behaves, what your account needs and what to do when something fails. The examples use the sample data in
+[`docs/sample-data`](../sample-data).
 
 ## 1. Start a server to try
 
@@ -27,6 +30,20 @@ self-signed certificate; it applies to this connection only, while *Settings ›
 and the **Certificate fingerprint**. They open by themselves when the connection uses one of them.
 
 The dialog keeps its **Test connection** and **Save** buttons in view; a form taller than the screen scrolls above them.
+**Test connection** opens its own window with each step (host found, port open, signed in) and its time, and says what to
+try when a step fails.
+
+The sample data (`docs/sample-data/elasticsearch.sh`, which needs `bash`, `curl` and `python`) creates the indices `cpu` and
+`mem` (24 hours of one point a minute for three hosts), `gps` (a vehicle's track, for the map) and `logs` (a few days of web
+requests, with an object field `host.name`, an `ip` field and a `message` text field with a `.keyword` multi-field):
+
+```bash
+bash docs/sample-data/elasticsearch.sh
+ES_URL=https://localhost:9200 ES_USER=elastic ES_PASSWORD=secret ES_INSECURE=1 bash docs/sample-data/elasticsearch.sh
+```
+
+`ES_API_KEY` signs in with an API key instead; `ES_INSECURE=1` skips the certificate check. The four indices are deleted and
+created again.
 
 ### A cluster of several nodes
 
@@ -175,7 +192,107 @@ SQL (or the selected SQL) to `_sql/translate` and see `GET index/_search` with t
 edit and run it. Click **SQL** to go back: both versions are kept, with your changes to each, so you can switch back and
 forth. The SQL is converted again only when you changed it. A request you wrote yourself has no SQL to go back to.
 
-## 4. Results
+Press **F5** or **Ctrl+E** to run the editor, or only the selected text. IntelliSense lists the indices and their fields.
+
+## 4. Query cookbook
+
+The examples run against the sample data. In SQL, quote names with dots, dashes or `@` in double quotes (`"@timestamp"`,
+`"host.name"`, `"logs-*"`); SQL returns at most 10,000 rows.
+
+**Average per 5 minutes, per host** (SQL; the result can be drawn as a chart)
+
+```sql
+SELECT HISTOGRAM("@timestamp", INTERVAL 5 MINUTES) AS bucket, host, AVG(usage_user) AS avg_user
+FROM cpu
+WHERE "@timestamp" > NOW() - INTERVAL 1 HOUR
+GROUP BY bucket, host
+ORDER BY bucket DESC
+```
+
+**Average per 5 minutes with Query DSL**: a bucket aggregation (`date_histogram`) with a metric below it gives a table of `key`, `doc_count` and the metric
+
+```
+POST cpu/_search
+{
+  "size": 0,
+  "query": { "range": { "@timestamp": { "gte": "now-1h" } } },
+  "aggs": {
+    "per_5m": {
+      "date_histogram": { "field": "@timestamp", "fixed_interval": "5m" },
+      "aggs": { "avg_user": { "avg": { "field": "usage_user" } } }
+    }
+  }
+}
+```
+
+**Latest and earliest value per host** (`LAST` and `FIRST` take the ordering field)
+
+```sql
+SELECT host, LAST(usage_user, "@timestamp") AS latest, FIRST(usage_user, "@timestamp") AS earliest
+FROM cpu GROUP BY host ORDER BY host
+```
+
+**95th percentile and the maximum**
+
+```sql
+SELECT host, PERCENTILE(usage_user, 95) AS p95, MAX(usage_user) AS peak FROM cpu GROUP BY host ORDER BY host
+```
+
+**Which hosts have the most errors** (an object field is quoted as one name)
+
+```sql
+SELECT "host.name", COUNT(*) AS errors FROM logs WHERE level = 'error' GROUP BY "host.name" ORDER BY errors DESC
+```
+
+**Full-text search** (`MATCH` in SQL, or `match` in Query DSL)
+
+```sql
+SELECT "@timestamp", "host.name", status, message FROM logs WHERE MATCH(message, 'orders 500') ORDER BY "@timestamp" DESC LIMIT 50
+```
+
+```
+GET logs/_search
+{ "query": { "bool": { "must": { "match": { "message": "orders" } }, "filter": { "term": { "status": 500 } } } }, "size": 50 }
+```
+
+**Requests from a network** (an `ip` field takes CIDR ranges)
+
+```
+GET logs/_search
+{ "query": { "term": { "client_ip": "10.0.1.0/24" } } }
+```
+
+**Draw a track on the map** (a result with `latitude` and `longitude` columns can be shown as a map)
+
+```sql
+SELECT "@timestamp", latitude, longitude, state, speed FROM gps ORDER BY "@timestamp"
+```
+
+**The cluster's own APIs** (any endpoint works; `format=json` makes `_cat` answers a table)
+
+```
+GET _cat/indices?format=json&s=store.size:desc
+GET _cluster/health
+GET cpu/_mapping
+GET _cat/shards/cpu?format=json
+```
+
+**Write documents** (`_bulk` takes one JSON object per line; `refresh=wait_for` makes them visible at once)
+
+```
+POST cpu/_bulk?refresh=wait_for
+{ "index": {} }
+{ "@timestamp": "2026-12-15T10:00:00Z", "host": "web-9", "region": "eu", "usage_user": 12.5, "usage_system": 3.1 }
+```
+
+**Delete documents that match a query**
+
+```
+POST logs/_delete_by_query
+{ "query": { "range": { "@timestamp": { "lt": "now-30d" } } } }
+```
+
+## 5. Results
 
 | Response | Shown as |
 | --- | --- |
@@ -202,7 +319,46 @@ Each one shows what will change and asks first, and waits for the index to refre
 The form lists the fields of the mapping; a dotted name such as `customer.name` becomes an object. Numbers and booleans are
 typed for their field; type arrays and nested fields as JSON (`["a","b"]`). SQL results cannot be edited (they have no `_id`).
 
-## 5. When something fails
+## 6. What your account needs
+
+With security on, what you can see and do depends on the privileges of the user or API key. The built-in role `superuser`
+(the `elastic` user) can do everything. A narrower role needs:
+
+| To | Privileges |
+| --- | --- |
+| Connect, see the version | none beyond signing in (`GET /`) |
+| See the tree and read documents | `monitor` (the index list comes from `_cat/indices`), `view_index_metadata` and `read` on the indices |
+| Run SQL and convert it to Query DSL | `read` on the indices |
+| Insert, edit and delete documents | `write` on the index (or `index`, `delete`) |
+| Create, refresh, close or delete indices, aliases and templates | `manage` on the indices (`create_index`, `delete_index`), `manage_index_templates` on the cluster |
+| Statistics, Diagnostics, tasks (Show Queries) | `monitor` on the cluster; **Kill Query** needs `manage` on the cluster |
+| Cluster tools (shard allocation, watermarks...) | `manage` on the cluster |
+| Snapshot repositories and snapshots | `manage` on the cluster (or `create_snapshot` to take snapshots) |
+| Users and Roles | `manage_security` on the cluster (`read_security` to only see them) |
+
+What the account may not do is still shown, and running it shows the error of Elasticsearch
+(`security_exception: action [...] is unauthorized`). An API key has at most the privileges of the user who made it.
+
+## 7. What is a tag here?
+
+Elasticsearch has no tags. Tickbird shows the fields whose type is `keyword`, `constant_keyword`, `wildcard`, `ip` or `boolean`
+as **Keyword Fields** (the tag keys), and every field with its type under **Show Mapping** (the field keys). **Show Keyword
+Values** lists the most common values of a keyword field (up to 500, from a `terms` aggregation). A `text` field is not a
+keyword field, but its `.keyword` multi-field is. It is a convenience only, so the same views work for all databases.
+
+## 8. Differences to keep in mind
+
+| | Elasticsearch | In Tickbird |
+| --- | --- | --- |
+| Databases | None; a cluster holds indices | The tree shows groups (Indices, Aliases, Data Streams...) in their place |
+| Retention | Index lifecycle policies (ILM) | Retention-policy commands are hidden |
+| Continuous queries, backfill | Transforms and rollups | Hidden; run the `_transform` APIs in a query tab |
+| Series, Drop Series | Not a concept | **Delete All Documents** keeps the index and its mapping |
+| Writes visible | After a refresh (about 1 s) | Record edits wait for it; `?refresh=wait_for` does the same in a request |
+| SQL | Read only, at most 10,000 rows | Use a Query DSL search with `from` and `size`, or `search_after`, for more |
+| Schema | Mappings; a field's type cannot be changed | Make a new index and `_reindex` into it |
+
+## 9. When something fails
 
 | Message | Try |
 | --- | --- |
@@ -211,8 +367,20 @@ typed for their field; type arrays and nested fields as JSON (`["a","b"]`). SQL 
 | `index_not_found_exception` | The index in the request line does not exist. |
 | `verification_exception` (SQL) | A column or index name is wrong; quote names with dots or dashes: `"host.name"`, `"logs-*"`. |
 | The request body is not valid JSON | Fix the body; nothing was sent. |
+| Connection refused or a timeout | The server is not running or the port is not published. Check `docker ps` and that the URL has the right port (`9200`). |
+| `cluster_block_exception` (read-only) | The disk passed the flood-stage watermark, so indices became read-only. Free disk space; Elasticsearch 7.4 and later lift the block by themselves, or use **Cluster Read-Only…** › `off`. |
+| `search_phase_execution_exception` with `Fielddata is disabled on text fields` | Sort or aggregate on the `.keyword` multi-field (`message.keyword`) instead of the text field. |
+| `illegal_argument_exception: Result window is too large` | `from` + `size` may not pass 10,000; narrow the query or use `search_after`. |
+| An index is missing from the tree | Press **Refresh**. Hidden and system indices (names starting with `.`) are left out on purpose; query them by name. |
+| Just-written documents are not found | Wait a second, or run `POST index/_refresh`. |
 
-## 6. Integration tests
+## 10. Integration tests
 
 `ElasticsearchIntegrationTests` runs every command against a real server when `TICKBIRD_ES_HOST` is set (see the class
 comment for the Docker command and the optional port, SSL, user, password and API key variables).
+
+## Disclaimer
+
+The program is provided AS IS with NO WARRANTY OF ANY KIND, INCLUDING THE WARRANTY OF DESIGN, MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.
+
+The provider of this tool is not responsible or liable for any loss of data, or any other loss or damage, arising from its use. Back up your data before running commands that change or delete it.

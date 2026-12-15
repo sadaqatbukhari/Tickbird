@@ -91,8 +91,8 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         TranslateToName = "Query DSL",
         VersionLabel = "Elasticsearch Version",
         UrlSchemes = new[] { "elasticsearch", "elastic", "es", "http", "https" },
-        SignInHint = "Leave the user empty and put an API key in the password box to sign in with an API key. "
-                     + "A new Elasticsearch 8 has the user elastic and needs HTTPS (turn on Use SSL, and Skip TLS verification for its self-signed certificate).",
+        SignInHint = "To sign in with an API key, choose API key under Sign in. "
+                     + "A new Elasticsearch 8 has the user elastic and needs an https:// URL (for its self-signed certificate, enter its fingerprint or skip the check under Certificate options).",
         ConnectionHint = "The REST API, usually port 9200; https:// turns on SSL. For a cluster, list its nodes separated by commas: the next one is used when one is down.",
         SampleQuery = SampleSearch,
         CompletionExtras = new (string, string, bool)[]
