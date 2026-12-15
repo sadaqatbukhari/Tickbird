@@ -208,6 +208,16 @@
             <Style Selector="TreeView#Tree TreeViewItem /template/ Border#PART_LayoutRoot">
               <Setter Property="CornerRadius" Value="2" />
             </Style>
+            <!-- A hairline between connections (and groups), so collapsed connections read as separate rows. It sits
+                 above every one but the first, so an expanded connection keeps its children next to it. -->
+            <Style Selector="TreeView#Tree TreeViewItem[Tag=Connection]:not(:nth-child(1)) /template/ Border#PART_LayoutRoot,
+                             TreeView#Tree TreeViewItem[Tag=Group]:not(:nth-child(1)) /template/ Border#PART_LayoutRoot">
+              <Setter Property="BorderBrush" Value="#e3ebf3" />
+              <Setter Property="BorderThickness" Value="0,1,0,0" />
+              <!-- Other rows have a 1px transparent border all round; the padding keeps the text where theirs is. -->
+              <Setter Property="Padding" Value="1,0,1,1" />
+              <Setter Property="CornerRadius" Value="0" />
+            </Style>
             <Style Selector="TreeView#Tree TreeViewItem:pointerover /template/ Border#PART_LayoutRoot">
               <Setter Property="Background" Value="#e1ebf3" />
             </Style>
@@ -275,6 +285,8 @@
                 <Style Selector="TreeViewItem">
                   <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
                   <Setter Property="IsVisible" Value="{Binding IsShown}" />
+                  <!-- The node type (Connection, Group...), for the separator style above. -->
+                  <Setter Property="Tag" Value="{Binding IconName}" />
                 </Style>
               </TreeView.Styles>
               <TreeView.DataTemplates>
