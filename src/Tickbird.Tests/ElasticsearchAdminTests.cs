@@ -712,3 +712,54 @@ public class ElasticsearchLanguageTests
         Assert.Equal("Query DSL", ElasticsearchClient.Profile.TranslateToName);
     }
 }
+
+/// <summary>The address box of the Elasticsearch connection dialog.</summary>
+public class ElasticsearchAddressTests
+{
+    [Theory]
+    [InlineData("https://172.20.20.28:9200", "172.20.20.28", 9200, true)]
+    [InlineData("http://localhost", "localhost", 9200, false)]
+    [InlineData("es.example.com:9243", "es.example.com", 9243, null)]
+    [InlineData("https://es1:9200, https://es2:9200", "es1, es2", 9200, true)]
+    [InlineData("[\"https://es1:9200\", \"https://es2:9200\"]", "es1, es2", 9200, true)]
+    [InlineData("https://es1:9201;\nhttps://es2:9202", "es1:9201, es2:9202", 9201, true)]
+    [InlineData("https://es.example.com:9243/some/path?x=1", "es.example.com", 9243, true)]
+    [InlineData("https://[::1]:9200", "::1", 9200, true)]
+    public void Parse_ReadsHostPortAndScheme(string text, string host, int port, bool? ssl)
+    {
+        var parsed = ElasticsearchAddress.Parse(text)!;
+        Assert.Equal(host, parsed.Host);
+        Assert.Equal(port, parsed.Port);
+        Assert.Equal(ssl, parsed.UseSsl);
+        Assert.False(parsed.HasCredentials);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData("https://")]
+    [InlineData("[ ]")]
+    public void Parse_NoHost_IsNull(string text) => Assert.Null(ElasticsearchAddress.Parse(text));
+
+    [Fact]
+    public void Parse_TakesTheUserAndPassword()
+    {
+        var parsed = ElasticsearchAddress.Parse("https://elastic:s%40cret@es:9200")!;
+        Assert.Equal("elastic", parsed.Username);
+        Assert.Equal("s@cret", parsed.Password);
+        Assert.Equal("es", parsed.Host);
+    }
+
+    [Theory]
+    [InlineData("localhost", 9200, false, "http://localhost:9200")]
+    [InlineData("es1, es2", 9200, true, "https://es1:9200, https://es2:9200")]
+    [InlineData("es1:9201, es2", 9200, true, "https://es1:9201, https://es2:9200")]
+    [InlineData("::1", 9200, true, "https://[::1]:9200")]
+    public void Format_WritesEveryNode(string host, int port, bool ssl, string expected)
+    {
+        var text = ElasticsearchAddress.Format(host, (ushort)port, ssl);
+        Assert.Equal(expected, text);
+        var back = ElasticsearchAddress.Parse(text)!;
+        Assert.Equal(ssl, back.UseSsl);
+    }
+}

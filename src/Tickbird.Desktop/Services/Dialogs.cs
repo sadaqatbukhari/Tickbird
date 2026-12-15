@@ -281,19 +281,37 @@ public sealed class FormDialog : Window
     {
         if (errorText.Parent is Panel errorParent) errorParent.Children.Remove(errorText);
         if (footer.Parent is Panel footerParent) footerParent.Children.Remove(footer);
-        Content = new StackPanel
+        // The footer (Test, Save, Cancel) and an error stay at the bottom; a form taller than the screen scrolls above them.
+        var footerBorder = new Border
         {
-            Children =
-            {
-                body,
-                new Border { Padding = new Thickness(24, 0, 24, 12), Child = errorText },
-                new Border
-                {
-                    BorderBrush = TickbirdTheme.Line, BorderThickness = new Thickness(0, 1, 0, 0),
-                    Padding = new Thickness(24, 16), Child = footer
-                }
-            }
+            BorderBrush = TickbirdTheme.Line, BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(24, 16), Child = footer
         };
+        var error = new Border { Padding = new Thickness(24, 0, 24, 12), Child = errorText };
+        var panel = new DockPanel();
+        DockPanel.SetDock(footerBorder, Dock.Bottom);
+        DockPanel.SetDock(error, Dock.Bottom);
+        panel.Children.Add(footerBorder);
+        panel.Children.Add(error);
+        panel.Children.Add(new ScrollViewer
+        {
+            Name = "FormBodyScroll", Content = body,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
+        });
+        Content = panel;
+        Opened += (_, _) => FitScreen();
+    }
+
+    /// <summary>Keeps the dialog within the screen it opens on, so its buttons can always be reached.</summary>
+    private void FitScreen()
+    {
+        var screen = Screens?.ScreenFromWindow(this) ?? Screens?.Primary;
+        if (screen == null) return;
+        var height = screen.WorkingArea.Height / screen.Scaling;
+        MaxHeight = Math.Max(320, height * 0.92);
+        if (Position.Y + Bounds.Height * screen.Scaling > screen.WorkingArea.Bottom)
+            Position = new PixelPoint(Position.X, Math.Max(screen.WorkingArea.Y, screen.WorkingArea.Bottom - (int)(MaxHeight * screen.Scaling) - 8));
     }
 
     public async Task<bool> ShowAsync(Window owner) => await ShowDialog<bool>(owner);

@@ -47,6 +47,8 @@ public class ElasticsearchDesktopTests
     {
         var save = Assert.Single(dialog.GetLogicalDescendants().OfType<Button>(), b => b.IsDefault);
         save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Pump();
+        Assert.True(result.IsCompleted, "The dialog did not save: " + dialog.Validate?.Invoke());   // rather than wait forever
         return await result;
     }
 
@@ -64,8 +66,14 @@ public class ElasticsearchDesktopTests
             Assert.Equal(9200, (int)Port(dialog).Value!);
             Assert.True(skipTls.IsVisible);
             Assert.True(User(dialog).IsVisible);
-            Assert.Contains(dialog.GetLogicalDescendants().OfType<TextBlock>(), t => t.Text == "Password / API key");
+            Assert.Contains(dialog.GetLogicalDescendants().OfType<TextBlock>(), t => t.Text == "Password" && t.IsVisible);
             Assert.Contains("9200", Named<TextBlock>(dialog, "ConnectionHint").Text);
+            // One address box instead of the connection string, host, port and Use SSL; the certificate options are folded away.
+            Assert.True(Named<TextBox>(dialog, "ConnectionAddress").IsVisible);
+            Assert.False(Named<TextBox>(dialog, "ConnectionHost").IsEffectivelyVisible);
+            Assert.False(Named<TextBox>(dialog, "ConnectionUrl").IsEffectivelyVisible);
+            Assert.True(Named<WrapPanel>(dialog, "ConnectionAuthChoice").IsVisible);
+            Assert.False(Named<Expander>(dialog, "ConnectionTlsOptions").IsExpanded);
         }
         finally { owner.Close(); }
     }
@@ -147,6 +155,7 @@ public class ElasticsearchDesktopTests
             Pump();
             Assert.Equal("server1, server2, server3", Named<TextBox>(dialog, "ConnectionHost").Text);
             Assert.Equal(9200, (int)Port(dialog).Value!);
+            Assert.Equal("https://server1:9200, https://server2:9200, https://server3:9200", Named<TextBox>(dialog, "ConnectionAddress").Text);
 
             User(dialog).Text = "elastic";
             Named<TextBox>(dialog, "ConnectionSecret").Text = "pw";
@@ -178,6 +187,164 @@ public class ElasticsearchDesktopTests
             Pump();
             Assert.False(result.IsCompleted);                                       // the dialog stays open with the error
             Assert.Contains(dialog.GetLogicalDescendants().OfType<TextBlock>(), t => t.Text?.Contains("64 hexadecimal digits") == true);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task TheAddressBox_GivesTheHostPortAndSsl()
+    {
+        var (owner, dialog, result) = await Open(null);
+        try
+        {
+            Choose(dialog, "Elasticsearch");
+            Named<TextBox>(dialog, "ConnectionAddress").Text = "https://172.20.20.28:9200";
+            User(dialog).Text = "elastic";
+            Named<TextBox>(dialog, "ConnectionSecret").Text = "pw";
+            var saved = await Save(dialog, result);
+
+            Assert.Equal("172.20.20.28", saved!.Host);
+            Assert.Equal(9200, saved.Port);
+            Assert.True(saved.UseSsl);
+            Assert.Equal("elastic", saved.Username);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task NodesOnOtherPorts_KeepTheirPorts()
+    {
+        var (owner, dialog, result) = await Open(null);
+        try
+        {
+            Choose(dialog, "Elasticsearch");
+            Named<TextBox>(dialog, "ConnectionAddress").Text = "http://es1:9201, http://es2:9202";
+            Named<RadioButton>(dialog, "ConnectionAuthNone").IsChecked = true;
+            var saved = await Save(dialog, result);
+
+            Assert.False(saved!.UseSsl);
+            Assert.Equal(new[] { ("es1", (ushort)9201), ("es2", (ushort)9202) }, ElasticsearchClient.NodesOf(saved).Select(n => (n.Host, (ushort)n.Port)));
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task EditingACluster_ShowsItsAddress_AndOpensTheCertificateOptionsInUse()
+    {
+        var existing = new DatabaseConnection("1", "es", "server1, server2", 9200, "elastic", "pw", true)
+        {
+            Kind = DatabaseKind.Elasticsearch, CertificateFingerprint = string.Join(":", Enumerable.Repeat("AB", 32))
+        };
+        var (owner, dialog, result) = await Open(existing);
+        try
+        {
+            Assert.Equal("https://server1:9200, https://server2:9200", Named<TextBox>(dialog, "ConnectionAddress").Text);
+            Assert.True(Named<RadioButton>(dialog, "ConnectionAuthBasic").IsChecked);
+            Assert.True(Named<Expander>(dialog, "ConnectionTlsOptions").IsExpanded);
+            var saved = await Save(dialog, result);
+            Assert.Equal("server1, server2", saved!.Host);
+            Assert.Equal("pw", saved.Password);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task TheSignInChoice_ShowsOnlyItsFields()
+    {
+        var (owner, dialog, result) = await Open(null);
+        try
+        {
+            Choose(dialog, "Elasticsearch");
+            Named<TextBox>(dialog, "ConnectionAddress").Text = "https://localhost:9200";
+            User(dialog).Text = "elastic";
+            var secret = Named<TextBox>(dialog, "ConnectionSecret");
+
+            Pump();
+            Assert.Equal("localhost", Named<TextBox>(dialog, "ConnectionHost").Text);
+            Named<RadioButton>(dialog, "ConnectionAuthApiKey").IsChecked = true;
+            Pump();
+            Assert.Equal("localhost", Named<TextBox>(dialog, "ConnectionHost").Text);
+            Assert.Equal("https://localhost:9200", Named<TextBox>(dialog, "ConnectionAddress").Text);
+            Assert.False(User(dialog).IsVisible);
+            Assert.True(secret.IsVisible);
+            Assert.Contains(dialog.GetLogicalDescendants().OfType<TextBlock>(), t => t.Text == "API key" && t.IsVisible);
+
+            Named<RadioButton>(dialog, "ConnectionAuthNone").IsChecked = true;
+            Pump();
+            Assert.False(User(dialog).IsVisible);
+            Assert.False(secret.IsVisible);
+
+            Named<RadioButton>(dialog, "ConnectionAuthApiKey").IsChecked = true;
+            secret.Text = "a2V5OnNlY3JldA==";
+            var saved = await Save(dialog, result);
+            Assert.Equal("a2V5OnNlY3JldA==", saved!.Token);
+            Assert.Null(saved.Username);                   // the user typed before is not saved with an API key
+            Assert.Null(saved.Password);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task NoSignIn_SavesNoSecrets()
+    {
+        var existing = new DatabaseConnection("1", "es", "localhost", 9200, "elastic", "pw", false) { Kind = DatabaseKind.Elasticsearch };
+        var (owner, dialog, result) = await Open(existing);
+        try
+        {
+            Named<RadioButton>(dialog, "ConnectionAuthNone").IsChecked = true;
+            var saved = await Save(dialog, result);
+            Assert.Null(saved!.Username);
+            Assert.Null(saved.Password);
+            Assert.Null(saved.Token);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task AUserInTheUrl_MovesToTheSignInBoxes()
+    {
+        var (owner, dialog, _) = await Open(null);
+        try
+        {
+            Choose(dialog, "Elasticsearch");
+            Named<RadioButton>(dialog, "ConnectionAuthNone").IsChecked = true;
+            var address = Named<TextBox>(dialog, "ConnectionAddress");
+            address.Text = "https://elastic:s%40cret@es.example.com:9243";
+            address.RaiseEvent(new RoutedEventArgs(Avalonia.Input.InputElement.LostFocusEvent));
+            Pump();
+
+            Assert.Equal("https://es.example.com:9243", address.Text);       // no password left in the URL
+            Assert.True(Named<RadioButton>(dialog, "ConnectionAuthBasic").IsChecked);
+            Assert.Equal("elastic", User(dialog).Text);
+            Assert.Equal("s@cret", Named<TextBox>(dialog, "ConnectionSecret").Text);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task OtherDatabases_KeepHostAndPort()
+    {
+        var (owner, dialog, _) = await Open(null);
+        try
+        {
+            Assert.True(Named<TextBox>(dialog, "ConnectionHost").IsVisible);
+            Assert.False(Named<TextBox>(dialog, "ConnectionAddress").IsVisible);
+            Assert.False(Named<WrapPanel>(dialog, "ConnectionAuthChoice").IsVisible);
+            Assert.False(Named<Expander>(dialog, "ConnectionTlsOptions").IsVisible);
+        }
+        finally { owner.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task TheButtons_StayOutsideTheScrollingForm()
+    {
+        var (owner, dialog, _) = await Open(null);
+        try
+        {
+            var scroll = dialog.GetLogicalDescendants().OfType<ScrollViewer>().Single(v => v.Name == "FormBodyScroll");
+            var save = Assert.Single(dialog.GetLogicalDescendants().OfType<Button>(), b => b.IsDefault);
+            Assert.DoesNotContain(save, scroll.GetLogicalDescendants());
+            Assert.Contains(Named<TextBox>(dialog, "ConnectionHost"), scroll.GetLogicalDescendants());
         }
         finally { owner.Close(); }
     }

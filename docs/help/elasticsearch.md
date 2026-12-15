@@ -9,38 +9,42 @@ streams, read an index's documents and mapping, run Query DSL requests and SQL, 
 docker run -d --name tickbird-es -p 9200:9200 -e discovery.type=single-node -e xpack.security.enabled=false docker.elastic.co/elasticsearch/elasticsearch:8.15.0
 ```
 
-In **Manage Connections** choose **Elasticsearch**, host `localhost`, port `9200`.
+In **Manage Connections** choose **Elasticsearch** and enter the cluster's **URL**, for example `http://localhost:9200`.
+The URL is the whole address: `https://` turns on SSL (the default of Elasticsearch 8 with security), and a URL without a
+port uses 9200. A user and password typed in the URL (`https://elastic:secret@host:9200`) move to their own boxes when you
+leave the URL box.
 
-With security on (the default of Elasticsearch 8), turn on **Use SSL**, and **Skip TLS certificate verification** for the
-cluster's self-signed certificate. Sign in either way:
+Choose how to **Sign in**:
 
-| Sign-in | Username | Password / API key |
-| --- | --- | --- |
-| User and password (basic) | `elastic` | the password |
-| API key | *(empty)* | the encoded API key (the `encoded` value of `POST _security/api_key`) |
-| Open cluster | *(empty)* | *(empty)* |
+| Sign in | Fill in |
+| --- | --- |
+| None | nothing (a cluster without security) |
+| User and password | the user, for example `elastic`, and the password |
+| API key | the encoded API key (the `encoded` value of `POST _security/api_key`) |
 
-A connection string works too: `https://elastic:secret@search.example.com:9200` or `elasticsearch://search.example.com?api_key=...`.
+**Certificate options**, folded under the sign-in, hold **Skip TLS certificate verification** (for a cluster's
+self-signed certificate; it applies to this connection only, while *Settings › Allow untrusted certificates* applies to all)
+and the **Certificate fingerprint**. They open by themselves when the connection uses one of them.
 
-**Skip TLS certificate verification** applies to this connection only; *Settings › Allow untrusted certificates* applies to all.
+The dialog keeps its **Test connection** and **Save** buttons in view; a form taller than the screen scrolls above them.
 
 ### A cluster of several nodes
 
-List the nodes in **Host**, separated by commas: `server1, server2, server3`. A node may have its own port
-(`server1, server2:9201`); the others use the **Port** box. Requests go to the first node; when a node cannot be reached
-(no answer within 10 seconds, connection refused, unknown host or a refused certificate), the next one is tried and then kept.
-A wrong password or any other error answer is not a reason to change node, and a request that may have reached a node is
-never sent again, so a write is not repeated. **Test connection** reports which nodes did not answer.
-
-Pasting the nodes' URLs in the **URL** box fills in the host list, for example the `urls` of a config file:
+List the nodes in **URL**, separated by commas: `https://server1:9200, https://server2:9200, https://server3:9200`. A node
+may have its own port (`https://server1:9200, https://server2:9201`). Pasting the `urls` of a config file works too:
 
 ```
 ["https://server1:9200", "https://server2:9200", "https://server3:9200"]
 ```
 
+Requests go to the first node; when a node cannot be reached (no answer within 10 seconds, connection refused, unknown host
+or a refused certificate), the next one is tried and then kept.
+A wrong password or any other error answer is not a reason to change node, and a request that may have reached a node is
+never sent again, so a write is not repeated. **Test connection** reports which nodes did not answer.
+
 ### Certificate fingerprint
 
-With **Use SSL** on, enter the SHA-256 fingerprint of the cluster's certificate, or of the CA that signed it, in
+With an `https://` URL, enter the SHA-256 fingerprint of the cluster's certificate, or of the CA that signed it, in
 **Certificate fingerprint** (`AB:CD:…` or plain hex). Only a certificate with that fingerprint, or one whose chain (as the server sends it) includes that CA, is
 then accepted. This trusts a self-signed cluster without **Skip TLS certificate verification** and without installing the
 CA. When a fingerprint is set, it is used instead of the skip option. To read it:
@@ -202,8 +206,8 @@ typed for their field; type arrays and nested fields as JSON (`["a","b"]`). SQL 
 
 | Message | Try |
 | --- | --- |
-| `401 Unauthorized` / `security_exception` | Check the user and password, or leave the user empty for an API key. |
-| The secure connection could not be set up | Turn on **Use SSL** for an Elasticsearch 8 with security; tick **Skip TLS certificate verification** for a self-signed certificate. |
+| `401 Unauthorized` / `security_exception` | Check **Sign in**: the user and password, or choose **API key**. |
+| The secure connection could not be set up | Use an `https://` URL for an Elasticsearch 8 with security; for a self-signed certificate, enter its fingerprint or tick **Skip TLS certificate verification** under **Certificate options**. |
 | `index_not_found_exception` | The index in the request line does not exist. |
 | `verification_exception` (SQL) | A column or index name is wrong; quote names with dots or dashes: `"host.name"`, `"logs-*"`. |
 | The request body is not valid JSON | Fix the body; nothing was sent. |

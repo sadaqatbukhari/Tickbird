@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Tickbird.Core.Data;
+using Tickbird.Core.Data.Elasticsearch;
 using Tickbird.Core.Providers;
 using Tickbird.Core.Navigation;
 using Tickbird.Core.Query;
@@ -296,22 +297,54 @@ public static class TickbirdDialogs
             Children = { new TextBlock { Text = "Certificate fingerprint", FontSize = 12 }, fingerprint }
         };
         ToolTip.SetTip(fingerprint, "The SHA-256 fingerprint of the server's certificate or of the CA that signed it. Only a certificate with this fingerprint is accepted, so a self-signed cluster is safe without skipping verification.");
+        // Elasticsearch: one address box (https://host:9200, or the nodes of a cluster) stands for the host, port and Use SSL,
+        // the sign-in is a choice (none, user and password, API key) and the certificate options are folded away.
+        var address = Ui.Text(watermark: "https://localhost:9200, or the nodes of a cluster: https://es1:9200, https://es2:9200");
+        ToolTip.SetTip(address, "The URL of the REST API. https:// turns on SSL. For a cluster, list its nodes separated by commas: when one is down, the next one is used. You can paste the \"urls\" of a config file.");
+        RadioButton AuthOption(string name, string text) => new() { Name = name, Content = text, GroupName = "ConnectionAuth" + Guid.NewGuid().ToString("N"), Margin = new Thickness(0, 0, 14, 0) };
+        var authNone = AuthOption("ConnectionAuthNone", "None");
+        var authBasic = AuthOption("ConnectionAuthBasic", "User and password");
+        var authKey = AuthOption("ConnectionAuthApiKey", "API key");
+        authKey.GroupName = authBasic.GroupName = authNone.GroupName;
+        var authChoice = new WrapPanel { Name = "ConnectionAuthChoice", Children = { authNone, authBasic, authKey } };
+        var tlsOptions = new Expander { Header = "Certificate options" };
+        bool HasKey(DatabaseConnection c) => !string.IsNullOrEmpty(c.Token);
+        if (existing != null && HasKey(existing)) authKey.IsChecked = true;
+        else if (existing != null && string.IsNullOrEmpty(existing.Username) && string.IsNullOrEmpty(existing.Password)) authNone.IsChecked = true;
+        else authBasic.IsChecked = true;
+        tlsOptions.IsExpanded = existing != null && (existing.SkipTlsVerify || !string.IsNullOrWhiteSpace(existing.CertificateFingerprint));
         var usernameLabel = new TextBlock { Text = "Username:", VerticalAlignment = VerticalAlignment.Center };
         var secretLabel = new TextBlock { Text = "Password:", VerticalAlignment = VerticalAlignment.Center };
 
         DatabaseProfile Selected() => profiles[Math.Max(0, server.SelectedIndex)];
+        // Elasticsearch: one address box, and a choice of sign-in.
+        static bool OneAddress(DatabaseProfile p) => p.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey && p.SupportsCertificateFingerprint;
+        Auth authChoiceValue() => authNone.IsChecked == true ? Auth.None : authKey.IsChecked == true ? Auth.ApiKey : Auth.Basic;
         var shownProfile = Selected();
         ConnectionDialogLayout.Parts? parts = null;
+        // The address box text written by the dialog: TextChanged arrives later than the change, so it is remembered rather than flagged.
+        string? shownAddress = null;
         void UpdateFields(bool updatePort)
         {
             var profile = Selected();
             var token = profile.Authentication == AuthenticationStyle.Token;
             var either = profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey;
-            username.IsVisible = !token;
-            secretLabel.Text = token ? "API Token" : either ? "Password / API key" : "Password";
-            secret.Watermark = either ? "Password, or an API key when the user is empty" : token ? "Enter API token" : "Enter password";
+            var oneAddress = OneAddress(profile);
+            username.IsVisible = usernameLabel.IsVisible = !token && !(oneAddress && authChoiceValue() != Auth.Basic);
+            secret.IsVisible = secretLabel.IsVisible = !(oneAddress && authChoiceValue() == Auth.None);
+            secretLabel.Text = token ? "API Token" : oneAddress ? (authChoiceValue() == Auth.ApiKey ? "API key" : "Password")
+                : either ? "Password / API key" : "Password";
+            secret.Watermark = oneAddress ? (authChoiceValue() == Auth.ApiKey ? "The encoded API key (id:key in Base64)" : "Enter password")
+                : either ? "Password, or an API key when the user is empty" : token ? "Enter API token" : "Enter password";
             skipTls.IsVisible = profile.SupportsSkipTlsVerify;
             fingerprintRow.IsVisible = profile.SupportsCertificateFingerprint;
+            if (parts != null)
+            {
+                foreach (var row in parts.HostRows) row.IsVisible = !oneAddress;
+                foreach (var row in parts.AddressRows) row.IsVisible = oneAddress;
+                foreach (var row in parts.AuthChoiceRows) row.IsVisible = oneAddress;
+                tlsOptions.IsVisible = oneAddress;
+            }
             // What changes with the database: the Database field (CrateDB has one database), a note, a starting user.
             database.IsVisible = profile.UsesDatabaseName;
             if (parts != null)
@@ -329,22 +362,64 @@ public static class TickbirdDialogs
             // Move the port to the new database's default, unless the user typed another one.
             if (updatePort && (int)(port.Value ?? 0) == shownProfile.DefaultPort) port.Value = profile.DefaultPort;
             shownProfile = profile;
+            if (!oneAddress) shownAddress = null;
+            else if (parts != null && !addressHasFocus()) ShowAddress();
         }
         server.SelectionChanged += (_, _) => UpdateFields(true);
+        foreach (var option in new[] { authNone, authBasic, authKey })
+            option.IsCheckedChanged += (_, _) => { if (option.IsChecked == true) UpdateFields(false); };
 
+        // The address box and the host, port and Use SSL it stands for are kept in step.
+        void ShowAddress()
+        {
+            if (shownAddress != null) ApplyAddress();          // what the user typed first
+            shownAddress = string.IsNullOrWhiteSpace(host.Text) ? ""
+                : ElasticsearchAddress.Format(ConnectionAdvisor.CleanHost(host.Text), (ushort)(port.Value ?? 9200), useSsl.IsChecked == true);
+            address.Text = shownAddress;
+        }
+        // Copies what the user typed in the address box to the host, port and Use SSL (when it was not written here).
+        void ApplyAddress()
+        {
+            if (!OneAddress(Selected()) || shownAddress == null) return;   // not filled in yet: the host is still the truth
+            if (string.Equals(address.Text ?? "", shownAddress, StringComparison.Ordinal)) return;
+            shownAddress = address.Text ?? "";
+            if (ElasticsearchAddress.Parse(address.Text) is not { } parsed) { host.Text = ""; return; }
+            host.Text = parsed.Host;
+            port.Value = parsed.Port;
+            if (parsed.UseSsl is { } ssl) useSsl.IsChecked = ssl;
+        }
+        address.TextChanged += (_, _) => ApplyAddress();
+        // When the box is left: a user and password typed in the URL move to their own boxes, and the URL is tidied.
+        address.LostFocus += (_, _) =>
+        {
+            ApplyAddress();
+            if (ElasticsearchAddress.Parse(address.Text) is not { } parsed) return;
+            if (parsed.HasCredentials)
+            {
+                authBasic.IsChecked = true;
+                username.Text = parsed.Username ?? "";
+                secret.Text = parsed.Password ?? "";
+            }
+            ShowAddress();
+        };
+        bool addressHasFocus() => address.IsFocused;
         // clean = true is the connection to save: the host without a scheme, path or port, and a port typed after the host.
         DatabaseConnection Build(string id, bool clean = false)
         {
             var profile = Selected();
-            // Elasticsearch: with a user the secret is a password, without one it is an API key.
+            if (OneAddress(profile)) ApplyAddress();
+            // Elasticsearch: the sign-in chosen; with user and password but no user, the secret is an API key (as before).
+            var either = profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey;
+            var anonymous = either && authChoiceValue() == Auth.None;
             var token = profile.Authentication == AuthenticationStyle.Token
-                        || (profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey && string.IsNullOrWhiteSpace(username.Text));
+                        || (either && authChoiceValue() == Auth.ApiKey)
+                        || (either && authChoiceValue() == Auth.Basic && string.IsNullOrWhiteSpace(username.Text));
             var typedPort = clean ? ConnectionAdvisor.PortInHost(host.Text) : null;
             return new DatabaseConnection(id, name.Text ?? "", clean ? ConnectionAdvisor.CleanHost(host.Text) : host.Text ?? "",
                 typedPort ?? (ushort)(port.Value ?? profile.DefaultPort),
-                token ? null : username.Text, token ? null : secret.Text, useSsl.IsChecked == true,
+                token || anonymous ? null : username.Text, token || anonymous ? null : secret.Text, useSsl.IsChecked == true,
                 profile.UsesDatabaseName && !string.IsNullOrWhiteSpace(database.Text) ? database.Text : null, InfluxDbServerVersion.InfluxDb1,
-                token && !string.IsNullOrEmpty(secret.Text) ? secret.Text : null)
+                token && !anonymous && !string.IsNullOrEmpty(secret.Text) ? secret.Text : null)
             {
                 Group = SelectedGroup(),
                 Color = colors.Value,
@@ -358,7 +433,7 @@ public static class TickbirdDialogs
             ("Name:", name), ("Group:", groupRow), ("Colour:", colors), ("Server:", server), ("Host:", host), ("Port:", port), ("Database:", database),
             ("Username:", username), ("Password:", secret), ("", useSsl), ("", skipTls), ("", fingerprintRow));
         parts = ConnectionDialogLayout.Apply(dialog, existing == null, name, groupRow, colors, server, host, port, database,
-            username, usernameLabel, secret, secretLabel, useSsl, skipTls, fingerprintRow);
+            username, usernameLabel, secret, secretLabel, useSsl, skipTls, fingerprintRow, address, authChoice, tlsOptions);
         // The name and host are always required; the chosen database may add its own checks (CrateDB's port 4200 is HTTP).
         dialog.Validate = () => ConnectionAdvisor.FirstError(Build(existing?.Id ?? "validate"));
 
@@ -424,14 +499,16 @@ public static class TickbirdDialogs
                 host.Text = parsed.Host;
                 port.Value = parsed.Port;
                 username.Text = parsed.Username ?? profile.DefaultUsername;
-                if (parsed.Token != null && profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey) username.Text = "";
+                if (parsed.Token != null && profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey) { username.Text = ""; authKey.IsChecked = true; }
+                else if (profile.Authentication == AuthenticationStyle.UsernamePasswordOrApiKey && (parsed.Username ?? parsed.Password) != null) authBasic.IsChecked = true;
                 secret.Text = parsed.Token ?? parsed.Password ?? "";
                 database.Text = parsed.Database ?? "";
                 useSsl.IsChecked = parsed.UseSsl;
-                if (parsed.Fingerprint != null) fingerprint.Text = parsed.Fingerprint;
+                if (parsed.Fingerprint != null) { fingerprint.Text = parsed.Fingerprint; tlsOptions.IsExpanded = true; }
                 clearedByUs = true;
                 parts.Url.Text = "";
                 parts.UrlNote.Text = $"Filled in from the connection string: {profile.DisplayName} on {parsed.Host}:{parsed.Port}.";
+                UpdateFields(false);
             }
             finally { applyingUrl = false; }
             Refresh();
@@ -490,6 +567,9 @@ public static class TickbirdDialogs
 
         return await dialog.ShowAsync(owner) ? Build(existing?.Id ?? Guid.NewGuid().ToString(), clean: true) : null;
     }
+
+    /// <summary>The sign-in choice of the Elasticsearch connection dialog.</summary>
+    private enum Auth { None, Basic, ApiKey }
 
     /// <summary>Creates the test of a connection. Tests replace it to run without a network.</summary>
     public static Func<IConnectionTester> DiagnosticsFactory { get; set; } = () => new ConnectionDiagnostics();

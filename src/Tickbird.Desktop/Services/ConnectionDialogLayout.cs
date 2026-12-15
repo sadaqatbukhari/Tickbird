@@ -16,18 +16,29 @@ internal static class ConnectionDialogLayout
     private static readonly IBrush Blue = Brush.Parse("#176FC1");
 
     /// <summary>The parts of the dialog that change with the chosen database.</summary>
-    internal sealed record Parts(TextBlock DatabaseLabel, TextBlock Hint, TextBox Url, TextBlock UrlNote, StackPanel Advice, StackPanel TestResult);
+    internal sealed record Parts(TextBlock DatabaseLabel, TextBlock Hint, TextBox Url, TextBlock UrlNote, StackPanel Advice, StackPanel TestResult)
+    {
+        /// <summary>The rows a database with a single address box (Elasticsearch) hides: the connection string, host and port, Use SSL.</summary>
+        public Control[] HostRows { get; init; } = Array.Empty<Control>();
+
+        /// <summary>The address box row (label and box), shown instead of <see cref="HostRows"/>.</summary>
+        public Control[] AddressRows { get; init; } = Array.Empty<Control>();
+
+        /// <summary>The sign-in choice row (label and buttons).</summary>
+        public Control[] AuthChoiceRows { get; init; } = Array.Empty<Control>();
+    }
 
     internal static Parts Apply(FormDialog dialog, bool creating, TextBox name, Control group, Control colors,
         ComboBox server, TextBox host, NumericUpDown port, TextBox database, TextBox username,
-        TextBlock usernameLabel, TextBox secret, TextBlock secretLabel, CheckBox useSsl, CheckBox? skipTls = null, Control? fingerprintRow = null)
+        TextBlock usernameLabel, TextBox secret, TextBlock secretLabel, CheckBox useSsl, CheckBox? skipTls = null, Control? fingerprintRow = null,
+        TextBox? address = null, Control? authChoice = null, Expander? tlsOptions = null)
     {
         dialog.Width = 520;
         dialog.Background = Brushes.White;
         dialog.Foreground = Ink;
         if (Icons.Get("Connection") is { } icon) dialog.Icon = new WindowIcon(icon);
         dialog.Classes.Add("connectionEditor");
-        foreach (var control in new Control?[] { name, group, colors, server, host, port, database, username, secret, useSsl, skipTls, fingerprintRow })
+        foreach (var control in new Control?[] { name, group, colors, server, host, port, database, username, secret, useSsl, skipTls, fingerprintRow, address, authChoice, tlsOptions })
             if (control?.Parent is Panel parent) parent.Children.Remove(control);
         AddStyle(dialog, "TextBox", (TextBox.ForegroundProperty, Ink), (TextBox.FontSizeProperty, 12d),
             (TextBox.MinHeightProperty, 32d), (TextBox.BorderBrushProperty, Brush.Parse("#D4DFEC")),
@@ -80,7 +91,8 @@ internal static class ConnectionDialogLayout
 
         var serverFields = Fields();
         var url = new TextBox { Name = "ConnectionUrl", Watermark = "Paste a connection string, for example postgresql://user:password@host:5432/database" };
-        AddRow(serverFields, Label("URL"), url);
+        var urlLabel = Label("URL");
+        AddRow(serverFields, urlLabel, url);
         var urlNote = new TextBlock
         {
             Name = "ConnectionUrlNote", FontSize = 10.5, Foreground = Muted, TextWrapping = TextWrapping.Wrap, IsVisible = false
@@ -90,15 +102,22 @@ internal static class ConnectionDialogLayout
         serverFields.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
         serverFields.Children.Add(urlNote);
         AddRow(serverFields, Label("Server"), server);
-        var address = new Grid { ColumnDefinitions = new ColumnDefinitions("*,132"), ColumnSpacing = 10 };
+        var addressGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,132"), ColumnSpacing = 10 };
         Grid.SetColumn(host, 0);
         Grid.SetRow(host, 0);
-        address.Children.Add(host);
+        addressGrid.Children.Add(host);
         var portField = new StackPanel { Spacing = 3, Children = { new TextBlock { Text = "Port", FontSize = 11, Foreground = Ink }, port } };
         Grid.SetColumn(portField, 1);
-        address.Children.Add(portField);
+        addressGrid.Children.Add(portField);
         host.VerticalAlignment = VerticalAlignment.Bottom;
-        AddRow(serverFields, Label("Host"), address);
+        var hostLabel = Label("Host");
+        AddRow(serverFields, hostLabel, addressGrid);
+        var addressLabel = Label("URL");
+        if (address != null)
+        {
+            address.Name = "ConnectionAddress";
+            AddRow(serverFields, addressLabel, address);
+        }
         var databaseLabel = Label("Database");
         databaseLabel.Name = "ConnectionDatabaseLabel";
         AddRow(serverFields, databaseLabel, database);
@@ -112,6 +131,8 @@ internal static class ConnectionDialogLayout
         usernameLabel.Text = "Username";
         usernameLabel.FontSize = secretLabel.FontSize = 12;
         usernameLabel.Foreground = secretLabel.Foreground = Ink;
+        var signInLabel = Label("Sign in");
+        if (authChoice != null) AddRow(auth, signInLabel, authChoice);
         AddRow(auth, usernameLabel, username);
         AddRow(auth, secretLabel, secret);
 
@@ -148,16 +169,32 @@ internal static class ConnectionDialogLayout
             generalHeading, general, Section("SERVER"), serverFields, hint, advice,
             Section("AUTHENTICATION"), auth, ssl
         } };
-        if (skipTls != null) body.Children.Add(skipTls);
+        // The certificate options are folded away (Elasticsearch) or follow Use SSL as before.
+        var tlsPanel = tlsOptions == null ? body : new StackPanel { Margin = new Thickness(0, 0, 0, 4) };
+        if (skipTls != null) tlsPanel.Children.Add(skipTls);
         if (fingerprintRow != null)
         {
             fingerprintRow.Margin = new Thickness(0, 12, 0, 0);
             if (fingerprintRow is Panel { Children.Count: > 0 } row && row.Children[0] is TextBlock label) label.Foreground = Ink;
-            body.Children.Add(fingerprintRow);
+            tlsPanel.Children.Add(fingerprintRow);
+        }
+        if (tlsOptions != null)
+        {
+            if (skipTls != null) skipTls.Margin = new Thickness(0, 4, 0, 0);
+            tlsOptions.Name = "ConnectionTlsOptions";
+            tlsOptions.Content = tlsPanel;
+            tlsOptions.Margin = new Thickness(0, 12, 0, 0);
+            tlsOptions.HorizontalAlignment = HorizontalAlignment.Stretch;
+            body.Children.Add(tlsOptions);
         }
         body.Children.Add(testResult);
         dialog.SetBody(body);
-        return new Parts(databaseLabel, hint, url, urlNote, advice, testResult);
+        return new Parts(databaseLabel, hint, url, urlNote, advice, testResult)
+        {
+            HostRows = new Control[] { urlLabel, url, hostLabel, addressGrid, ssl },
+            AddressRows = address == null ? Array.Empty<Control>() : new Control[] { addressLabel, address },
+            AuthChoiceRows = authChoice == null ? Array.Empty<Control>() : new Control[] { signInLabel, authChoice }
+        };
     }
 
     internal static object ActionContent(string text, string geometry)
