@@ -224,6 +224,12 @@ public sealed class DatabaseProfile
     /// <summary>The text of the query tab's convert action (for example "Convert to Query DSL") when <see cref="DatabaseCapabilities.TranslateQuery"/> is supported.</summary>
     public string TranslateQueryText { get; init; } = "Convert Query";
 
+    /// <summary>The name of the language a query is converted from, on the query tab's switch (Elasticsearch: "SQL").</summary>
+    public string TranslateFromName { get; init; } = "SQL";
+
+    /// <summary>The name of the language a query is converted to, on the query tab's switch (Elasticsearch: "Query DSL").</summary>
+    public string TranslateToName { get; init; } = "Native";
+
     /// <summary>Writes the starter query of a new query tab.</summary>
     public Func<string, string> SampleQuery { get; init; } = measurement => $"SELECT * FROM \"{measurement}\" LIMIT 100";
 

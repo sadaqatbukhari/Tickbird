@@ -349,6 +349,9 @@ namespace Tickbird.Core.Data
         public virtual Task<string> TranslateQueryAsync(string database, string query, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException("Converting queries is not supported for this database.");
 
+        /// <summary>True when the query is in the language <see cref="TranslateQueryAsync"/> converts from (Elasticsearch: SQL).</summary>
+        public virtual bool IsTranslatable(string query) => false;
+
         #endregion Translate
 
         #region Object actions

@@ -166,8 +166,10 @@ SELECT "host.name", COUNT(*) AS requests FROM "logs-*" GROUP BY "host.name" ORDE
 
 Anything else is **SQL**, run with the `_sql` endpoint (up to 10,000 rows).
 
-**Convert to Query DSL** (under the results) sends the SQL, or the selected SQL, to `_sql/translate` and replaces it with
-`GET index/_search` and the generated Query DSL, so you can read and edit it. **Ctrl+Z** brings the SQL back.
+The **SQL | Query DSL** switch above the editor shows which of the two the editor holds. Click **Query DSL** to send the
+SQL (or the selected SQL) to `_sql/translate` and see `GET index/_search` with the generated Query DSL, so you can read,
+edit and run it. Click **SQL** to go back: both versions are kept, with your changes to each, so you can switch back and
+forth. The SQL is converted again only when you changed it. A request you wrote yourself has no SQL to go back to.
 
 ## 4. Results
 

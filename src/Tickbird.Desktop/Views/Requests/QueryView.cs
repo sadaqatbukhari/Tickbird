@@ -59,14 +59,23 @@ public sealed class QueryView : RequestView
         Foreground = Brush.Parse("#D81730"), Margin = new Thickness(0, 8, 8, 2), VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
     };
     /// <summary>
-    /// The convert action of databases that can turn a query into their own language (Elasticsearch: SQL into Query DSL).
-    /// Shown only when the connection's profile has <see cref="Tickbird.Core.Providers.DatabaseCapabilities.TranslateQuery"/>.
+    /// The switch of databases that can turn a query into their own language (Elasticsearch: SQL and Query DSL), above the
+    /// editor. Both versions are kept, so the user can go back and forth. Shown only when the connection's profile has
+    /// <see cref="Tickbird.Core.Providers.DatabaseCapabilities.TranslateQuery"/>.
     /// </summary>
-    private readonly Button translateButton = new()
+    private readonly Avalonia.Controls.Primitives.ToggleButton fromButton = LanguageButton("QueryLanguageFrom", new CornerRadius(5, 0, 0, 5));
+    private readonly Avalonia.Controls.Primitives.ToggleButton toButton = LanguageButton("QueryLanguageTo", new CornerRadius(0, 5, 5, 0));
+    private readonly StackPanel languageSwitch = new()
     {
-        Name = "TranslateQueryButton", IsVisible = false, Padding = new Thickness(10, 2), MinHeight = 26, FontSize = 12,
-        Margin = new Thickness(8, 8, 0, 2), VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+        Name = "QueryLanguageSwitch", Orientation = Avalonia.Layout.Orientation.Horizontal, IsVisible = false,
+        HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right, Margin = new Thickness(0, 0, 0, 6)
     };
+    // The two versions of the query: the SQL, and the request it was converted to (with the user's edits of each).
+    private string? fromVersion;
+    private string? toVersion;
+    // The SQL the request was converted from; when the SQL is changed, switching converts it again.
+    private string? convertedFrom;
+    private bool switching;
     private readonly Avalonia.Threading.DispatcherTimer runTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private CancellationTokenSource? running;
     private bool stopRequested;
@@ -88,11 +97,11 @@ public sealed class QueryView : RequestView
         // Ctrl+F find, Ctrl+H replace, F3 / Shift+F3 next / previous, Esc closes.
         searchPanel = SearchPanel.Install(editor);
         stopButton.Click += (_, _) => CancelQuery();
-        translateButton.Click += async (_, _) =>
-        {
-            try { await TranslateAsync(); }
-            catch (Exception ex) { if (OwnerWindow != null) await Dialogs.ShowExceptionAsync(OwnerWindow, ex); }
-        };
+        fromButton.Click += async (_, _) => await GuardSwitch(() => SwitchLanguageAsync(toNative: false));
+        toButton.Click += async (_, _) => await GuardSwitch(() => SwitchLanguageAsync(toNative: true));
+        languageSwitch.Children.Add(fromButton);
+        languageSwitch.Children.Add(toButton);
+        editor.TextChanged += (_, _) => { if (!switching) UpdateLanguageSwitch(); };
         // The client is set after the view is created; the action follows the connection's database once the tab is shown.
         AttachedToVisualTree += (_, _) => UpdateTranslateAction();
         ToolTip.SetTip(stopButton, "Stop the running query");
@@ -126,8 +135,6 @@ public sealed class QueryView : RequestView
         var status = new DockPanel();
         DockPanel.SetDock(stopButton, Dock.Left);
         status.Children.Add(stopButton);
-        DockPanel.SetDock(translateButton, Dock.Right);
-        status.Children.Add(translateButton);
         status.Children.Add(summary);
         DockPanel.SetDock(status, Dock.Bottom);
         bottom.Children.Add(status);
@@ -140,7 +147,7 @@ public sealed class QueryView : RequestView
             CornerRadius = new CornerRadius(9),
             Padding = new Thickness(12, 10),
             ClipToBounds = true,
-            Child = editor
+            Child = EditorWithSwitch()
         };
         var resultsCard = new Border
         {
@@ -323,31 +330,120 @@ public sealed class QueryView : RequestView
     /// <summary>True when the connection's database can convert the query (Elasticsearch: SQL into Query DSL).</summary>
     public bool CanTranslate => Client?.Connection.Profile.Supports(Tickbird.Core.Providers.DatabaseCapabilities.TranslateQuery) == true;
 
-    /// <summary>The convert button (exposed for tests).</summary>
-    public Button TranslateButton => translateButton;
+    /// <summary>The switch's button for the language queries are converted from: SQL (exposed for tests).</summary>
+    public Avalonia.Controls.Primitives.ToggleButton FromLanguageButton => fromButton;
 
-    /// <summary>Shows the convert action, with the database's words, when the connection supports it.</summary>
+    /// <summary>The switch's button for the database's own language: Query DSL (exposed for tests).</summary>
+    public Avalonia.Controls.Primitives.ToggleButton ToLanguageButton => toButton;
+
+    /// <summary>The SQL / Query DSL switch above the editor (exposed for tests).</summary>
+    public Control LanguageSwitch => languageSwitch;
+
+    private static Avalonia.Controls.Primitives.ToggleButton LanguageButton(string name, CornerRadius corners) => new()
+    {
+        Name = name, Padding = new Thickness(12, 2), MinHeight = 24, FontSize = 12, CornerRadius = corners,
+        VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+    };
+
+    private Control EditorWithSwitch()
+    {
+        var panel = new DockPanel();
+        DockPanel.SetDock(languageSwitch, Dock.Top);
+        panel.Children.Add(languageSwitch);
+        panel.Children.Add(editor);
+        return panel;
+    }
+
+    /// <summary>Shows the switch, with the database's words, when the connection supports it.</summary>
     public void UpdateTranslateAction()
     {
-        translateButton.IsVisible = CanTranslate;
+        languageSwitch.IsVisible = CanTranslate;
         if (!CanTranslate) return;
-        var text = Client.Connection.Profile.TranslateQueryText;
-        translateButton.Content = "⇄  " + text;
-        ToolTip.SetTip(translateButton, text + ": replaces the SQL query (or the selected one) with the request the database runs for it, so you can see and edit it.");
+        var profile = Client.Connection.Profile;
+        fromButton.Content = profile.TranslateFromName;
+        toButton.Content = profile.TranslateToName;
+        ToolTip.SetTip(fromButton, $"Show the {profile.TranslateFromName} query. Your changes to the {profile.TranslateToName} are kept.");
+        ToolTip.SetTip(toButton, $"{profile.TranslateQueryText}: shows the request the database runs for the {profile.TranslateFromName}. Both versions are kept, so you can switch back.");
+        UpdateLanguageSwitch();
+    }
+
+    /// <summary>True when the editor holds the language queries are converted from (SQL), false for the database's own (Query DSL).</summary>
+    public bool ShowsFromLanguage => CanTranslate && Client.IsTranslatable(editor.Text ?? "");
+
+    /// <summary>Marks the button of the language the editor holds now.</summary>
+    private void UpdateLanguageSwitch()
+    {
+        if (!CanTranslate) return;
+        var from = ShowsFromLanguage;
+        fromButton.IsChecked = from;
+        toButton.IsChecked = !from;
+    }
+
+    private async Task GuardSwitch(Func<Task> action)
+    {
+        try { await action(); }
+        catch (Exception ex) { if (OwnerWindow != null) await Dialogs.ShowExceptionAsync(OwnerWindow, ex); }
+        finally { UpdateLanguageSwitch(); }
+    }
+
+    /// <summary>
+    /// Switches the editor between the SQL and the request it converts to, keeping both. To the request: the kept one when
+    /// the SQL is unchanged since it was converted, otherwise the SQL is converted (again). Back to SQL: the request as
+    /// edited is kept, and the SQL comes back. Each switch can be undone (Ctrl+Z).
+    /// </summary>
+    public async Task SwitchLanguageAsync(bool toNative)
+    {
+        if (!CanTranslate) return;
+        var profile = Client.Connection.Profile;
+        var text = editor.Text ?? "";
+        if (toNative == !ShowsFromLanguage) return;              // already showing it
+        if (toNative)
+        {
+            if (toVersion != null && string.Equals(text, convertedFrom, StringComparison.Ordinal))
+            {
+                fromVersion = text;
+                Show(toVersion);
+                summary.Text = $"{profile.TranslateToName}. Click {profile.TranslateFromName} to go back; both versions are kept.";
+                return;
+            }
+            await TranslateAsync();
+            return;
+        }
+        if (fromVersion == null)
+        {
+            if (OwnerWindow != null)
+                await Dialogs.ShowMessageAsync(OwnerWindow, profile.TranslateFromName,
+                    $"This {profile.TranslateToName} was not converted from {profile.TranslateFromName} here, so there is no {profile.TranslateFromName} to go back to.");
+            return;
+        }
+        toVersion = text;                                       // keep the request with the user's changes
+        convertedFrom = fromVersion;
+        Show(fromVersion);
+        summary.Text = $"{profile.TranslateFromName}. Click {profile.TranslateToName} to see the request again; your changes to it are kept.";
+    }
+
+    private void Show(string text)
+    {
+        switching = true;
+        try { editor.Document.Replace(0, editor.Document.TextLength, text); }
+        finally { switching = false; }
+        UpdateLanguageSwitch();
     }
 
     /// <summary>
     /// Replaces the SQL query (the selection, or the whole editor) with the database's own query: for Elasticsearch,
-    /// <c>GET index/_search</c> and the Query DSL from <c>_sql/translate</c>. The change can be undone (Ctrl+Z).
+    /// <c>GET index/_search</c> and the Query DSL from <c>_sql/translate</c>. The SQL is kept, so the switch above the editor
+    /// brings it back; Ctrl+Z also does.
     /// </summary>
     public async Task TranslateAsync()
     {
         if (!CanTranslate) return;
+        var profile = Client.Connection.Profile;
         var selection = editor.SelectedText;
         var query = QueryText.TextToExecute(selection, editor.Text);
         if (string.IsNullOrWhiteSpace(query))
         {
-            if (OwnerWindow != null) await Dialogs.ShowMessageAsync(OwnerWindow, Client.Connection.Profile.TranslateQueryText, "Select or enter a SQL query to convert.");
+            if (OwnerWindow != null) await Dialogs.ShowMessageAsync(OwnerWindow, profile.TranslateQueryText, $"Select or enter a {profile.TranslateFromName} query to convert.");
             return;
         }
         summary.Text = "Converting…";
@@ -358,9 +454,18 @@ public sealed class QueryView : RequestView
             summary.Text = "The query could not be converted.";
             throw;
         }
-        if (!string.IsNullOrEmpty(selection)) editor.SelectedText = converted;
-        else editor.Document.Replace(0, editor.Document.TextLength, converted);
-        summary.Text = "Converted. Edit the request if needed and run it (F5); Ctrl+Z brings the SQL back.";
+        var before = editor.Text ?? "";
+        if (!string.IsNullOrEmpty(selection))
+        {
+            switching = true;
+            try { editor.SelectedText = converted; }
+            finally { switching = false; }
+        }
+        else Show(converted);
+        fromVersion = convertedFrom = before;
+        toVersion = editor.Text;
+        UpdateLanguageSwitch();
+        summary.Text = $"Converted. Edit the request if needed and run it (F5); click {profile.TranslateFromName} above to go back, both versions are kept.";
     }
 
     /// <summary>True while a query from this editor is running.</summary>

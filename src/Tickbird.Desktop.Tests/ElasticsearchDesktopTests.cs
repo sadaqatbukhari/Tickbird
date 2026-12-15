@@ -182,27 +182,108 @@ public class ElasticsearchDesktopTests
         finally { owner.Close(); }
     }
 
-    [AvaloniaFact]
-    public async Task ConvertToQueryDsl_ReplacesTheSqlWithTheSearch()
+    private const string Sql = "SELECT host FROM logs WHERE host = 'web-1' LIMIT 10";
+
+    private static (QueryView View, Window Host, TranslateHandler Handler) SqlTab(string text = Sql)
     {
         var handler = new TranslateHandler();
         var client = new ElasticsearchClient(new DatabaseConnection("es", "es", "localhost", 9200, null, null, false) { Kind = DatabaseKind.Elasticsearch }, handler);
-        var view = new QueryView { Client = client, Database = ElasticsearchClient.IndicesGroup, EditorText = "SELECT host FROM logs WHERE host = 'web-1' LIMIT 10" };
+        var view = new QueryView { Client = client, Database = ElasticsearchClient.IndicesGroup, EditorText = text };
         var host = new Window { Content = view, Width = 900, Height = 500 };
         host.Show();
+        Pump();
+        return (view, host, handler);
+    }
+
+    [AvaloniaFact]
+    public async Task ConvertToQueryDsl_ReplacesTheSqlWithTheSearch()
+    {
+        var (view, host, handler) = SqlTab();
         try
         {
-            Pump();
-            Assert.True(view.TranslateButton.IsVisible);
-            Assert.Contains("Convert to Query DSL", view.TranslateButton.Content as string);
+            Assert.True(view.LanguageSwitch.IsVisible);
+            Assert.Equal("SQL", view.FromLanguageButton.Content);
+            Assert.Equal("Query DSL", view.ToLanguageButton.Content);
+            Assert.True(view.FromLanguageButton.IsChecked);
 
             await view.TranslateAsync();
 
             Assert.StartsWith("GET logs/_search\n{", view.Editor.Text);
             Assert.Contains("\"host.keyword\"", view.Editor.Text);
-            Assert.Equal("SELECT host FROM logs WHERE host = 'web-1' LIMIT 10", handler.Sql);
+            Assert.Equal(Sql, handler.Sql);
+            Assert.True(view.ToLanguageButton.IsChecked);
             view.Editor.Undo();
-            Assert.Equal("SELECT host FROM logs WHERE host = 'web-1' LIMIT 10", view.Editor.Text);     // Ctrl+Z brings the SQL back
+            Assert.Equal(Sql, view.Editor.Text);     // Ctrl+Z brings the SQL back
+        }
+        finally { host.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task TheSwitch_KeepsBothVersions_AndTheEditsOfEach()
+    {
+        var (view, host, handler) = SqlTab();
+        try
+        {
+            await view.SwitchLanguageAsync(toNative: true);
+            Assert.Equal(1, handler.Calls);
+            Assert.False(view.ShowsFromLanguage);
+
+            // Edit the request, go back to SQL, then to the request again: the edit is still there, and nothing is converted again.
+            view.Editor.Document.Replace(0, view.Editor.Document.TextLength, view.Editor.Text.Replace("\"size\":10", "\"size\":25"));
+            var edited = view.Editor.Text;
+            await view.SwitchLanguageAsync(toNative: false);
+            Assert.Equal(Sql, view.Editor.Text);
+            Assert.True(view.FromLanguageButton.IsChecked);
+            Assert.False(view.ToLanguageButton.IsChecked);
+            await view.SwitchLanguageAsync(toNative: true);
+            Assert.Equal(edited, view.Editor.Text);
+            Assert.Equal(1, handler.Calls);
+
+            // A changed SQL is converted again.
+            await view.SwitchLanguageAsync(toNative: false);
+            view.Editor.Document.Replace(0, view.Editor.Document.TextLength, Sql.Replace("web-1", "web-2"));
+            await view.SwitchLanguageAsync(toNative: true);
+            Assert.Equal(2, handler.Calls);
+            Assert.Equal(Sql.Replace("web-1", "web-2"), handler.Sql);
+        }
+        finally { host.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task ClickingTheButtons_Switches()
+    {
+        var (view, host, _) = SqlTab();
+        try
+        {
+            view.ToLanguageButton.RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Primitives.ToggleButton.ClickEvent));
+            for (var i = 0; i < 20 && view.ShowsFromLanguage; i++) { await Task.Delay(10); Pump(); }
+            Assert.StartsWith("GET logs/_search", view.Editor.Text);
+            Assert.True(view.ToLanguageButton.IsChecked);
+            view.FromLanguageButton.RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Primitives.ToggleButton.ClickEvent));
+            Pump();
+            Assert.Equal(Sql, view.Editor.Text);
+            Assert.True(view.FromLanguageButton.IsChecked);
+            // Clicking the language already shown keeps it marked.
+            view.FromLanguageButton.RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Primitives.ToggleButton.ClickEvent));
+            Pump();
+            Assert.True(view.FromLanguageButton.IsChecked);
+        }
+        finally { host.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task ARequestWrittenByHand_HasNoSqlToGoBackTo()
+    {
+        var (view, host, handler) = SqlTab("GET logs/_search\n{ \"size\": 5 }");
+        try
+        {
+            Assert.True(view.ToLanguageButton.IsChecked);
+            _ = view.SwitchLanguageAsync(toNative: false);       // says so in a message
+            Pump();
+            Assert.Single(host.OwnedWindows);
+            Assert.StartsWith("GET logs/_search", view.Editor.Text);
+            Assert.Equal(0, handler.Calls);
+            host.OwnedWindows[0].Close();
         }
         finally { host.Close(); }
     }
@@ -220,7 +301,7 @@ public class ElasticsearchDesktopTests
         {
             Pump();
             Assert.False(view.CanTranslate);
-            Assert.False(view.TranslateButton.IsVisible);
+            Assert.False(view.LanguageSwitch.IsVisible);
         }
         finally { host.Close(); }
     }
@@ -229,10 +310,13 @@ public class ElasticsearchDesktopTests
     {
         public string? Sql { get; private set; }
 
+        public int Calls { get; private set; }
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.RequestUri!.AbsolutePath != "/_sql/translate") return new HttpResponseMessage(HttpStatusCode.NotFound);
             Sql = (string?)Newtonsoft.Json.Linq.JObject.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))["query"];
+            Calls++;
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("{\"size\":10,\"query\":{\"term\":{\"host.keyword\":{\"value\":\"web-1\"}}}}", Encoding.UTF8, "application/json")

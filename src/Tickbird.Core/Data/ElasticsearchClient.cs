@@ -87,6 +87,8 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         ValidateConnection = ValidateFingerprint,
         OpenRunsSampleQuery = true,
         TranslateQueryText = "Convert to Query DSL",
+        TranslateFromName = "SQL",
+        TranslateToName = "Query DSL",
         VersionLabel = "Elasticsearch Version",
         UrlSchemes = new[] { "elasticsearch", "elastic", "es", "http", "https" },
         SignInHint = "Leave the user empty and put an API key in the password box to sign in with an API key. "
@@ -477,6 +479,14 @@ public sealed class ElasticsearchClient : DatabaseClient, IDisposable
         var dsl = await SendAsync(HttpMethod.Post, "_sql/translate", new JObject { ["query"] = request.Text }.ToString(Formatting.None),
             "application/json", cancellationToken).ConfigureAwait(false);
         return TranslatedText(request.Text, dsl);
+    }
+
+    /// <summary>True for SQL, which can be converted; a REST request or a JSON body is Query DSL already.</summary>
+    public override bool IsTranslatable(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        try { return ElasticsearchRequest.Parse(query).Kind == ElasticsearchQueryKind.Sql; }
+        catch (Exception ex) when (ex is FormatException or ArgumentException) { return false; }   // a request with a broken body
     }
 
     /// <summary>The editor text for the answer of <c>_sql/translate</c> to a SQL query (exposed for tests).</summary>

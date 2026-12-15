@@ -693,3 +693,22 @@ public class ElasticsearchAdministrationTests
             fake.Requests.Single().Body);
     }
 }
+
+/// <summary>The SQL / Query DSL switch of the query tab: which language the editor holds.</summary>
+public class ElasticsearchLanguageTests
+{
+    [Theory]
+    [InlineData("SELECT * FROM logs", true)]
+    [InlineData("-- a comment\nSELECT 1", true)]
+    [InlineData("GET logs/_search\n{ \"size\": 1 }", false)]
+    [InlineData("{ \"query\": { \"match_all\": {} } }", false)]
+    [InlineData("GET logs/_search\n{ broken", false)]
+    [InlineData("", false)]
+    public void SqlCanBeConverted_ARequestCannot(string query, bool sql)
+    {
+        var client = new ElasticsearchClient(new DatabaseConnection("es", "es", "localhost", 9200, null, null, false) { Kind = DatabaseKind.Elasticsearch }, new FakeElasticsearch());
+        Assert.Equal(sql, client.IsTranslatable(query));
+        Assert.Equal("SQL", ElasticsearchClient.Profile.TranslateFromName);
+        Assert.Equal("Query DSL", ElasticsearchClient.Profile.TranslateToName);
+    }
+}
